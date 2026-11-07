@@ -1,0 +1,19 @@
+# Build output
+/target
+
+# Local tooling / agent working files (not part of the project)
+/.superpowers/
+/.remember/
+/docs/superpowers/
+/.claude/
+
+# Editors and OS
+.vscode/
+.idea/
+*.swp
+Thumbs.db
+Desktop.ini
+
+# Logs and crash dumps
+*.log
+*.dmp
