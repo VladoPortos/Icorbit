@@ -24,9 +24,10 @@ use windows::Win32::UI::Shell::{
     SHAppBarMessage, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowExW, FindWindowW, GetClassNameW, GetForegroundWindow, GetShellWindow,
-    GetWindowRect, IsWindowVisible, MONITORINFOF_PRIMARY, SPI_GETCLIENTAREAANIMATION, SW_HIDE,
-    SW_SHOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, ShowWindow, SystemParametersInfoW,
+    EnumWindows, FindWindowExW, FindWindowW, GUITHREADINFO, GetClassNameW, GetCursorPos,
+    GetForegroundWindow, GetGUIThreadInfo, GetShellWindow, GetWindowRect, GetWindowThreadProcessId,
+    IsWindowVisible, MONITORINFOF_PRIMARY, SPI_GETCLIENTAREAANIMATION, SW_HIDE, SW_SHOW,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, ShowWindow, SystemParametersInfoW, WindowFromPoint,
 };
 use windows::core::BOOL;
 use windows::core::{HSTRING, Interface, PCWSTR, w};
@@ -128,6 +129,43 @@ unsafe extern "system" fn find_defview(hwnd: HWND, out: LPARAM) -> BOOL {
 }
 
 /// The desktop's icon list view (child of SHELLDLL_DefView under Progman or a WorkerW).
+/// True while a drag-and-drop (OLE `DoDragDrop`) is in progress anywhere on the desktop.
+/// During such a drag the mouse capture of the foreground thread belongs to OLE's tracking
+/// window (class `CLIPBRDWNDCLASS`); ordinary mouse drags (moving a window, selecting text) don't
+/// have it, so this doesn't fire for those.
+pub fn ole_drag_in_progress() -> bool {
+    let tracking = |thread: u32| {
+        let mut info = GUITHREADINFO {
+            cbSize: size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: plain queries with a correctly sized struct and a local buffer.
+        unsafe {
+            if GetGUIThreadInfo(thread, &mut info).is_err() || info.hwndCapture.is_invalid() {
+                return false;
+            }
+            let mut buf = [0u16; 64];
+            let n = GetClassNameW(info.hwndCapture, &mut buf);
+            n > 0 && String::from_utf16_lossy(&buf[..n as usize]) == "CLIPBRDWNDCLASS"
+        }
+    };
+    // The drag source is normally the foreground thread (the user clicked it to start the
+    // drag); also check the thread under the pointer in case activation didn't happen.
+    if tracking(0) {
+        return true;
+    }
+    let mut pt = POINT::default();
+    // SAFETY: trivial queries; the window handle is only used to look up its thread.
+    unsafe {
+        if GetCursorPos(&mut pt).is_err() {
+            return false;
+        }
+        let hwnd = WindowFromPoint(pt);
+        let thread = GetWindowThreadProcessId(hwnd, None);
+        thread != 0 && tracking(thread)
+    }
+}
+
 pub fn desktop_listview() -> Option<HWND> {
     // SAFETY: window lookups only.
     unsafe {

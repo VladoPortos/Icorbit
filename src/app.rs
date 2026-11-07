@@ -18,19 +18,20 @@ use windows::Win32::System::Ole::{IDropTarget, OleInitialize, RegisterDragDrop, 
 use windows::Win32::System::Threading::INFINITE;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT,
-    TrackMouseEvent, VK_CONTROL, VK_LBUTTON, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+    GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+    VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::Shell::ABN_FULLSCREENAPP;
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetCursorPos,
-    GetWindowLongPtrW, KillTimer, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE,
-    PeekMessageW, PostMessageW, PostQuitMessage, QS_ALLINPUT, SW_HIDE, SW_RESTORE, SW_SHOW,
-    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WM_ACTIVATE, WM_APP, WM_CHAR,
-    WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_HOTKEY, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_QUIT, WM_RBUTTONUP,
-    WM_SETTINGCHANGE, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER,
+    GetWindowLongPtrW, HWND_BOTTOM, KillTimer, MSG, MWMO_INPUTAVAILABLE,
+    MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage,
+    QS_ALLINPUT, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER,
+    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
+    WINDOWPOS, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_QUIT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SIZE,
+    WM_SYSKEYDOWN, WM_TIMER, WM_WINDOWPOSCHANGING,
 };
 
 use crate::actions;
@@ -68,6 +69,8 @@ pub const WM_APP_TRAY: u32 = WM_APP + 4;
 pub const WM_APP_SETTINGS: u32 = WM_APP + 5;
 pub const WM_APP_APPBAR: u32 = WM_APP + 6;
 const TIMER_REVEAL: usize = 2;
+/// How often the resting launcher checks for drags / a nearby pointer (cheap queries).
+const REVEAL_POLL_MS: u32 = 250;
 const TIMER_FULLSCREEN: usize = 3;
 const REVEAL_RADIUS_DIP: f32 = 120.0;
 const RECOVERY_INTERVAL_MS: f64 = 2000.0;
@@ -111,6 +114,8 @@ pub struct App {
     settings_dirty: bool,
     hotkey_ok: bool,
     icons_hidden_by_us: bool,
+    /// A drag-and-drop is in progress: the node is raised as a drop target.
+    drag_raise: bool,
     /// The last removed item, until its Undo toast is gone or used.
     undo: Option<crate::model::store::Removed>,
     fullscreen_hidden: bool,
@@ -330,6 +335,7 @@ impl App {
             hotkey_ok: false,
             icons_hidden_by_us: false,
             undo: None,
+            drag_raise: false,
             fullscreen_hidden: false,
             reveal_timer: false,
             reveal_press: None,
@@ -447,6 +453,9 @@ impl App {
             right: (m.work.x + b.right() * s).ceil() as i32,
             bottom: (m.work.y + b.bottom() * s).ceil() as i32,
         };
+        // Raise before growing (so an opening fan is never drawn under other windows); the
+        // window drops back to desktop level once the launcher is at rest again.
+        self.update_z();
         if r != self.win.rect {
             if let Err(e) = self.win.set_bounds(&self.gfx, r, !self.fullscreen_hidden) {
                 log::error!("window bounds: {e:#}");
@@ -1221,6 +1230,16 @@ impl App {
                     self.dirty = true;
                 }
             }
+            WM_WINDOWPOSCHANGING if !self.win.raised() => {
+                // At rest, stay at desktop level even when Windows would bring us forward
+                // (e.g. a click on the node activates it).
+                // SAFETY: lParam is the WINDOWPOS being applied, valid for this message.
+                let pos = unsafe { &mut *(lp.0 as *mut WINDOWPOS) };
+                if pos.flags.0 & SWP_NOZORDER.0 == 0 {
+                    pos.hwndInsertAfter = HWND_BOTTOM;
+                }
+                return None;
+            }
             WM_ACTIVATE => {
                 if (wp.0 & 0xFFFF) == 0 && !self.modal {
                     if self.scene.is_open() {
@@ -1830,15 +1849,18 @@ impl App {
     }
 
     fn update_reveal_timer(&mut self) {
-        let want = self.scene.is_hidden() && !self.fullscreen_hidden;
+        // While the launcher rests at desktop level, watch for drags (so the node can come up as
+        // a drop target) and, when it is hidden, for the pointer coming close.
+        let want = !self.fullscreen_hidden && !self.win.raised() || self.drag_raise;
+        let want = want || self.scene.is_hidden() && !self.fullscreen_hidden;
         if want == self.reveal_timer {
             return;
         }
         self.reveal_press = None;
-        // SAFETY: 1 Hz timer on our own window, only while the node is hidden.
+        // SAFETY: low-rate timer on our own window, only while the launcher is at rest.
         unsafe {
             if want {
-                SetTimer(Some(self.win.hwnd), TIMER_REVEAL, 1000, None);
+                SetTimer(Some(self.win.hwnd), TIMER_REVEAL, REVEAL_POLL_MS, None);
             } else {
                 let _ = KillTimer(Some(self.win.hwnd), TIMER_REVEAL);
             }
@@ -1846,15 +1868,37 @@ impl App {
         self.reveal_timer = want;
     }
 
+    /// At rest the launcher sits at desktop level, beneath every window. It comes to the front
+    /// while it is in use: open (or closing), a menu/popover/toast is up, the node is being
+    /// moved, or a drag-and-drop is in progress (so it can be a drop target).
+    fn update_z(&mut self) {
+        let in_use = self.scene.phase() != Phase::Resting
+            || self.scene.menu_open()
+            || self.scene.toast_rect().is_some()
+            || self.drag.is_some()
+            || self.drag_raise;
+        let want = in_use && !self.fullscreen_hidden;
+        if want != self.win.raised() {
+            log::debug!(
+                "z: raised={want} phase={:?} menu={} toast={} drag={} ole={}",
+                self.scene.phase(),
+                self.scene.menu_open(),
+                self.scene.toast_rect().is_some(),
+                self.drag.is_some(),
+                self.drag_raise
+            );
+        }
+        self.win.set_raised(want);
+    }
+
     fn check_reveal(&mut self) {
         let mut pt = POINT::default();
-        // SAFETY: trivial queries (cursor position, left button state); nothing is recorded.
-        let (button, _) = unsafe {
-            (
-                GetAsyncKeyState(i32::from(VK_LBUTTON.0)) < 0,
-                GetCursorPos(&mut pt),
-            )
-        };
+        // SAFETY: trivial query of the cursor position; nothing is recorded.
+        let _ = unsafe { GetCursorPos(&mut pt) };
+        // Drags are detected precisely below (OLE drag-and-drop only), so the generic
+        // "button held and moved" heuristic is not used: moving a window or selecting text must
+        // not pull the node up.
+        let button = false;
         let s = self.scale();
         let input = RevealInput {
             node: self.node_px,
@@ -1869,7 +1913,12 @@ impl App {
             self.reveal_press,
         );
         self.reveal_press = press;
-        if reveal {
+        let dragging = system::ole_drag_in_progress();
+        if dragging != self.drag_raise {
+            self.drag_raise = dragging;
+            self.update_z();
+        }
+        if (reveal || dragging) && self.scene.is_hidden() {
             let now = self.now();
             self.scene.activity(now);
             self.dirty = true;

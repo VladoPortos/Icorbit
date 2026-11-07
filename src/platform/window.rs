@@ -30,10 +30,11 @@ use windows::Win32::Graphics::Dxgi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::AdjustWindowRectExForDpi;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, HWND_TOPMOST, IDC_ARROW, LoadCursorW, LoadIconW, RegisterClassExW,
-    SET_WINDOW_POS_FLAGS, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowPos,
-    WNDCLASSEXW, WNDPROC, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP, WS_SYSMENU,
+    CreateWindowExW, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, LoadCursorW, LoadIconW,
+    RegisterClassExW, SET_WINDOW_POS_FLAGS, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_SHOWWINDOW, SetWindowPos, WNDCLASSEXW, WNDPROC, WS_CAPTION, WS_EX_APPWINDOW,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP,
+    WS_SYSMENU,
 };
 use windows::core::{Interface, PCWSTR, w};
 
@@ -66,6 +67,8 @@ pub struct HostWindow {
     _visual: IDCompositionVisual,
     size: (u32, u32),
     pub rect: RECT,
+    /// On top of other windows (while the launcher is in use) instead of at desktop level.
+    raised: bool,
 }
 
 fn make_swapchain(gfx: &Gfx, w: u32, h: u32) -> anyhow::Result<IDXGISwapChain1> {
@@ -110,7 +113,8 @@ impl HostWindow {
             };
             RegisterClassExW(&wc);
             let hwnd = CreateWindowExW(
-                WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOREDIRECTIONBITMAP,
+                // Not topmost: at rest the node lives at desktop level, under every window.
+                WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP,
                 CLASS_NAME,
                 w!("Orbit"),
                 WS_POPUP,
@@ -144,6 +148,7 @@ impl HostWindow {
                 _visual: visual,
                 size: (1, 1),
                 rect: RECT::default(),
+                raised: false,
             })
         }
     }
@@ -225,6 +230,7 @@ impl HostWindow {
                 _visual: visual,
                 size: (client.0 as u32, client.1 as u32),
                 rect: RECT::default(),
+                raised: false,
             })
         }
     }
@@ -277,6 +283,51 @@ impl HostWindow {
     }
 
     /// Moves/resizes the window (pixels) and resizes the swapchain if needed.
+    fn z_order(&self) -> HWND {
+        if self.raised {
+            HWND_TOPMOST
+        } else {
+            HWND_BOTTOM
+        }
+    }
+
+    pub fn raised(&self) -> bool {
+        self.raised
+    }
+
+    /// Puts the launcher above all windows (`true`, while it is in use) or back at desktop
+    /// level beneath every other window (`false`, at rest).
+    pub fn set_raised(&mut self, raised: bool) {
+        if self.raised == raised {
+            return;
+        }
+        self.raised = raised;
+        // SAFETY: z-order change of our own window; position, size and activation untouched.
+        unsafe {
+            if !raised {
+                // Leave the topmost band first; HWND_BOTTOM alone keeps topmost windows topmost.
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    Some(HWND_NOTOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+            let _ = SetWindowPos(
+                self.hwnd,
+                Some(self.z_order()),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+
     pub fn set_bounds(&mut self, gfx: &Gfx, r: RECT, visible: bool) -> anyhow::Result<()> {
         let (w, h) = (
             ((r.right - r.left).max(1)) as u32,
@@ -303,7 +354,7 @@ impl HostWindow {
             }
             SetWindowPos(
                 self.hwnd,
-                Some(HWND_TOPMOST),
+                Some(self.z_order()),
                 r.left,
                 r.top,
                 w as i32,
