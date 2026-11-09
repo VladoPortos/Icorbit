@@ -89,6 +89,8 @@ struct Grid {
     alpha: Anim,
     anchor: PointF,
     max_h: f32,
+    /// Rows the group chips wrap onto (the header grows to fit them).
+    chip_rows: usize,
     /// "Jiggle" mode: icons can be dragged onto group chips. Value = when it started.
     edit_since: Option<f64>,
     /// Button held on a cell: (cell, where, when) — becomes edit mode after a long press.
@@ -1376,6 +1378,7 @@ impl Scene {
             g.ids.len(),
             scroll,
             g.max_h,
+            g.chip_rows,
         )
     }
 
@@ -1433,19 +1436,39 @@ impl Scene {
             return (Vec::new(), RectF::default(), None);
         };
         let (_, row) = parts::grid_header(self.grid_layout(g, 0.0).panel);
+        let (flow, plus, done) = self.chip_row_split(row);
+        (
+            parts::chip_rects(flow, &self.chip_widths(&g.chips)),
+            plus,
+            Some(done),
+        )
+    }
+
+    /// Splits the first chip row into the chip flow area, the + chip and the Organize/Done
+    /// button at its right end.
+    fn chip_row_split(&self, row: RectF) -> (RectF, RectF, RectF) {
         // "Organize" enters edit mode; while editing the same button reads "Done".
         let done_w = self.measure("Organize", true) * 0.9 + 28.0;
-        let done = Some(RectF::new(row.right() - done_w, row.y, done_w, row.h));
-        let plus_right = done.map_or(row.right(), |d| d.x - 8.0);
-        let plus = RectF::new(plus_right - row.h, row.y, row.h, row.h);
+        let done = RectF::new(row.right() - done_w, row.y, done_w, row.h);
+        let plus = RectF::new(done.x - 8.0 - row.h, row.y, row.h, row.h);
         let flow = RectF::new(row.x, row.y, (plus.x - 8.0 - row.x).max(0.0), row.h);
-        let widths: Vec<f32> = g
-            .chips
+        (flow, plus, done)
+    }
+
+    /// Chip text widths, measured bold for every chip so selecting one never reflows the rows.
+    fn chip_widths(&self, chips: &[(Chip, String)]) -> Vec<f32> {
+        chips
             .iter()
-            .enumerate()
-            .map(|(i, c)| self.measure(&c.1, i == g.chip) * 0.9)
-            .collect();
-        (parts::chip_rects(flow, &widths), plus, done)
+            .map(|c| self.measure(&c.1, true) * 0.9)
+            .collect()
+    }
+
+    /// Rows `chips` wrap onto in a panel on the current work area.
+    fn chip_rows_for(&self, chips: &[(Chip, String)]) -> usize {
+        let panel_w = GridLayout::panel_width(self.env.work_area);
+        let (_, row) = parts::grid_header(RectF::new(0.0, 0.0, panel_w, 0.0));
+        let (flow, _, _) = self.chip_row_split(row);
+        parts::chip_row_count(flow, &self.chip_widths(chips))
     }
 
     fn grid_chips(c: &Collection) -> Vec<(Chip, String)> {
@@ -1472,7 +1495,11 @@ impl Scene {
         let Some(g) = &mut self.grid else { return };
         let current = g.chips.get(g.chip).map(|ch| ch.0.clone());
         let scroll = g.scroll.target();
-        g.chips = Self::grid_chips(c);
+        let chips = Self::grid_chips(c);
+        let rows = self.chip_rows_for(&chips);
+        let Some(g) = &mut self.grid else { return };
+        g.chips = chips;
+        g.chip_rows = rows;
         g.chip = g
             .chips
             .iter()
@@ -1532,6 +1559,7 @@ impl Scene {
         }
         let all = ranking::all_items(c);
         let chips = Self::grid_chips(c);
+        let chip_rows = self.chip_rows_for(&chips);
         // Beside the node (never over it), on the fan's side when there is room.
         let (anchor, max_h) = GridLayout::place_beside(
             self.env.node,
@@ -1539,6 +1567,7 @@ impl Scene {
             self.layout.direction_deg,
             self.env.work_area,
             all.len(),
+            chip_rows,
         );
         let mut alpha = Anim::new(0.0);
         alpha.animate(1.0, now, 60.0, 220.0, ease_out_cubic);
@@ -1552,6 +1581,7 @@ impl Scene {
             alpha,
             anchor,
             max_h,
+            chip_rows,
             edit_since: None,
             press: None,
             drag: None,
@@ -1778,6 +1808,13 @@ impl Scene {
 
     pub fn set_env(&mut self, env: SceneEnv) {
         self.env = env;
+        // The panel width (and so how the chips wrap) follows the work area.
+        if let Some(chips) = self.grid.as_ref().map(|g| g.chips.clone()) {
+            let rows = self.chip_rows_for(&chips);
+            if let Some(g) = &mut self.grid {
+                g.chip_rows = rows;
+            }
+        }
         if self.phase == Phase::Resting {
             self.layout = FanLayout::compute(&FanInput {
                 node_center: self.env.node,
@@ -3903,6 +3940,43 @@ mod tests {
         assert_eq!(s.on_mouse_up(all, t + 630.0, &c), SceneAction::None);
     }
 
+    /// More groups than fit on one chip row: the chips wrap (none is dropped), the header grows
+    /// so the grid starts below them, and an icon can be dropped on the last group.
+    #[test]
+    fn chips_wrap_onto_more_rows_and_every_group_takes_drops() {
+        let mut c = coll(6);
+        for i in 0..8 {
+            c.groups.push(crate::model::item::Group {
+                id: GroupId::new(&format!("extra{i}")),
+                label: format!("Extra group {i}"),
+                builtin: false,
+            });
+        }
+        let (mut s, t) = grid_open(&c);
+        let n = s.grid.as_ref().unwrap().chips.len();
+        let rects = s.grid_chip_rects();
+        assert_eq!(rects.len(), n, "every chip is laid out");
+        let last = *rects.last().unwrap();
+        assert!(last.y > rects[0].y, "chips wrapped onto another row");
+        let l = s.grid_target_layout().unwrap();
+        assert!(
+            l.panel.contains_rect(&last),
+            "wrapped chips stay inside the panel"
+        );
+        assert!(
+            last.bottom() < l.viewport.y,
+            "grid starts below the last chip row"
+        );
+        // Drag an icon onto the last (wrapped) group.
+        let cell = s.grid_cell_rect(ItemId(1)).unwrap().center();
+        s.on_mouse_down(cell, t);
+        s.tick(t + LONG_PRESS_MS + 1.0);
+        s.on_mouse_move(last.center(), t + 600.0);
+        assert_eq!(
+            s.on_mouse_up(last.center(), t + 610.0, &c),
+            SceneAction::Command(ItemId(1), Command::SetGroup(Some(GroupId::new("extra7"))))
+        );
+    }
     #[test]
     fn organize_button_toggles_edit_mode_with_a_hint() {
         let c = coll(4);

@@ -5,8 +5,10 @@ use super::{PointF, RectF};
 pub const CELL: f32 = 76.0;
 pub const CELL_GAP: f32 = 14.0;
 pub const PAD: f32 = 20.0;
-/// Search field + group chips above the grid.
+/// Search field + one row of group chips above the grid.
 pub const HEADER: f32 = 112.0;
+/// Each extra (wrapped) chip row adds this much header height: chip height + row gap.
+pub const CHIP_ROW: f32 = 38.0;
 const MAX_COLUMNS: usize = 6;
 const MAX_PANEL_H: f32 = 600.0;
 const EDGE_MARGIN: f32 = 8.0;
@@ -38,10 +40,36 @@ impl GridLayout {
         count: usize,
         scroll: f32,
     ) -> GridLayout {
-        Self::compute_with(anchor, work_area, panel_count, count, scroll, f32::INFINITY)
+        Self::compute_with(
+            anchor,
+            work_area,
+            panel_count,
+            count,
+            scroll,
+            f32::INFINITY,
+            1,
+        )
     }
 
-    /// Like `compute_fixed`, with the panel no taller than `max_h` (it scrolls instead).
+    /// Header height for `chip_rows` rows of group chips (at least one).
+    pub fn header_h(chip_rows: usize) -> f32 {
+        HEADER + chip_rows.saturating_sub(1) as f32 * CHIP_ROW
+    }
+
+    fn columns_for(work_area: RectF) -> usize {
+        let safe = work_area.inflate(-EDGE_MARGIN);
+        let pitch = CELL + CELL_GAP;
+        let fit_cols = ((safe.w - 2.0 * PAD + CELL_GAP) / pitch).floor().max(1.0) as usize;
+        fit_cols.min(MAX_COLUMNS)
+    }
+
+    /// Panel width in `work_area` (independent of item count, anchor and header).
+    pub fn panel_width(work_area: RectF) -> f32 {
+        Self::columns_for(work_area) as f32 * (CELL + CELL_GAP) - CELL_GAP + 2.0 * PAD
+    }
+
+    /// Like `compute_fixed`, with the panel no taller than `max_h` (it scrolls instead) and a
+    /// header tall enough for `chip_rows` rows of group chips.
     pub fn compute_with(
         anchor: PointF,
         work_area: RectF,
@@ -49,20 +77,21 @@ impl GridLayout {
         count: usize,
         scroll: f32,
         max_h: f32,
+        chip_rows: usize,
     ) -> GridLayout {
         let safe = work_area.inflate(-EDGE_MARGIN);
         let pitch = CELL + CELL_GAP;
-        let fit_cols = ((safe.w - 2.0 * PAD + CELL_GAP) / pitch).floor().max(1.0) as usize;
-        let columns = fit_cols.min(MAX_COLUMNS);
+        let header = Self::header_h(chip_rows);
+        let columns = Self::columns_for(work_area);
         let rows_for = |n: usize| n.div_ceil(columns).max(1);
         let panel_content_h = rows_for(panel_count) as f32 * pitch - CELL_GAP;
         let content_h = rows_for(count) as f32 * pitch - CELL_GAP;
-        let max_view_h = (safe.h.min(MAX_PANEL_H).min(max_h) - HEADER - PAD).max(pitch - CELL_GAP);
+        let max_view_h = (safe.h.min(MAX_PANEL_H).min(max_h) - header - PAD).max(pitch - CELL_GAP);
         let view_h = panel_content_h.max(pitch - CELL_GAP).min(max_view_h);
-        let w = columns as f32 * pitch - CELL_GAP + 2.0 * PAD;
-        let h = HEADER + view_h + PAD;
+        let w = Self::panel_width(work_area);
+        let h = header + view_h + PAD;
         let panel = RectF::centered(anchor, w, h).clamp_into(&safe);
-        let viewport = RectF::new(panel.x + PAD, panel.y + HEADER, w - 2.0 * PAD, view_h);
+        let viewport = RectF::new(panel.x + PAD, panel.y + header, w - 2.0 * PAD, view_h);
         let max_scroll = (content_h - view_h).max(0.0);
         let scroll = scroll.clamp(0.0, max_scroll);
         let cells = (0..count)
@@ -96,9 +125,19 @@ impl GridLayout {
         pref_deg: f32,
         work_area: RectF,
         panel_count: usize,
+        chip_rows: usize,
     ) -> (PointF, f32) {
         let safe = work_area.inflate(-EDGE_MARGIN);
-        let full = Self::compute_fixed(node, work_area, panel_count, 0, 0.0).panel;
+        let full = Self::compute_with(
+            node,
+            work_area,
+            panel_count,
+            0,
+            0.0,
+            f32::INFINITY,
+            chip_rows,
+        )
+        .panel;
         let (w, h) = (full.w, full.h);
         // (unit direction, room on that side)
         let sides = [
@@ -130,7 +169,7 @@ impl GridLayout {
             .into_iter()
             .max_by(|&a, &b| sides[a].1.total_cmp(&sides[b].1))
             .unwrap_or(0);
-        let max_h = sides[i].1.max(HEADER + CELL + PAD);
+        let max_h = sides[i].1.max(Self::header_h(chip_rows) + CELL + PAD);
         let h = h.min(max_h);
         (anchor_for(i, h), max_h)
     }
@@ -160,8 +199,8 @@ mod tests {
     }
 
     fn placed(node: PointF, pref: f32, wa: RectF, n: usize) -> GridLayout {
-        let (anchor, max_h) = GridLayout::place_beside(node, 40.0, pref, wa, n);
-        GridLayout::compute_with(anchor, wa, n, n, 0.0, max_h)
+        let (anchor, max_h) = GridLayout::place_beside(node, 40.0, pref, wa, n, 1);
+        GridLayout::compute_with(anchor, wa, n, n, 0.0, max_h, 1)
     }
 
     /// The panel opens next to the node, never on top of it, and stays on screen.
@@ -203,6 +242,18 @@ mod tests {
         assert!(g.max_scroll > 0.0);
     }
 
+    #[test]
+    fn extra_chip_rows_push_the_grid_down_and_keep_the_width() {
+        let wa = RectF::new(0.0, 0.0, 1920.0, 1040.0);
+        let at = PointF::new(960.0, 500.0);
+        let one = GridLayout::compute_with(at, wa, 20, 20, 0.0, f32::INFINITY, 1);
+        let three = GridLayout::compute_with(at, wa, 20, 20, 0.0, f32::INFINITY, 3);
+        assert_eq!(one.viewport.y - one.panel.y, HEADER);
+        assert_eq!(three.viewport.y - three.panel.y, HEADER + 2.0 * CHIP_ROW);
+        assert_eq!(three.panel.w, one.panel.w);
+        assert_eq!(one.panel.w, GridLayout::panel_width(wa));
+        assert_eq!(GridLayout::header_h(0), HEADER);
+    }
     #[test]
     fn grid_scroll_is_clamped() {
         let wa = RectF::new(0.0, 0.0, 1920.0, 1040.0);

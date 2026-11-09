@@ -66,19 +66,29 @@ pub fn tab_rects(row: RectF, text_widths: &[f32]) -> Vec<RectF> {
 pub const CHIP_PAD: f32 = 14.0;
 pub const CHIP_GAP: f32 = 8.0;
 
-/// Left-aligned filter chips in a single row (chips past the row's end are dropped).
+/// Left-aligned filter chips starting in `row`; chips that do not fit wrap onto further rows
+/// below it (`CHIP_ROW` apart), so every chip is always shown. A chip wider than the row gets
+/// a row of its own.
 pub fn chip_rects(row: RectF, text_widths: &[f32]) -> Vec<RectF> {
-    let mut x = row.x;
-    let mut out = Vec::new();
+    let (mut x, mut y) = (row.x, row.y);
+    let mut out: Vec<RectF> = Vec::with_capacity(text_widths.len());
     for w in text_widths {
-        let r = RectF::new(x, row.y, w + 2.0 * CHIP_PAD, row.h);
-        if r.right() > row.right() + 0.01 {
-            break;
+        let mut r = RectF::new(x, y, w + 2.0 * CHIP_PAD, row.h);
+        if r.right() > row.right() + 0.01 && x > row.x {
+            y += crate::layout::grid::CHIP_ROW;
+            r = RectF::new(row.x, y, r.w, row.h);
         }
         x = r.right() + CHIP_GAP;
         out.push(r);
     }
     out
+}
+
+/// Number of rows `chip_rects` uses for these chips (at least one).
+pub fn chip_row_count(row: RectF, text_widths: &[f32]) -> usize {
+    chip_rects(row, text_widths).last().map_or(1, |r| {
+        ((r.y - row.y) / crate::layout::grid::CHIP_ROW).round() as usize + 1
+    })
 }
 
 /// Header of the All-shortcuts panel: search field and chip row.
@@ -99,12 +109,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn chips_flow_left_and_drop_overflow() {
+    fn chips_flow_left_and_wrap_overflow() {
+        use crate::layout::grid::CHIP_ROW;
         let row = RectF::new(10.0, 0.0, 200.0, 30.0);
         let r = chip_rects(row, &[40.0, 40.0, 40.0]);
-        assert_eq!(r.len(), 2, "third chip would overflow");
+        assert_eq!(
+            r.len(),
+            3,
+            "overflowing chips wrap instead of being dropped"
+        );
         assert_eq!(r[0].x, 10.0);
         assert!((r[1].x - (r[0].right() + CHIP_GAP)).abs() < 0.01);
+        assert_eq!(
+            (r[2].x, r[2].y),
+            (10.0, CHIP_ROW),
+            "third chip starts the next row"
+        );
+        assert_eq!(chip_row_count(row, &[40.0, 40.0, 40.0]), 2);
+        assert_eq!(chip_row_count(row, &[40.0]), 1);
+        assert_eq!(chip_row_count(row, &[]), 1);
+        // A chip wider than the row still gets placed, alone on its row.
+        let r = chip_rects(row, &[40.0, 500.0, 40.0]);
+        assert_eq!(r.len(), 3);
+        assert_eq!((r[1].x, r[1].y), (10.0, CHIP_ROW));
+        assert_eq!(r[2].y, 2.0 * CHIP_ROW);
     }
 
     #[test]
