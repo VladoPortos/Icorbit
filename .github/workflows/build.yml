@@ -89,9 +89,11 @@ jobs:
           Copy-Item "target\installer\orbit-$v-setup.exe" dist\
           Compress-Archive -Path target\release\orbit.exe, LICENSE, README.md `
             -DestinationPath "dist\orbit-$v-portable.zip"
-          Get-ChildItem dist | ForEach-Object {
+          # LF line endings so `sha256sum -c SHA256SUMS.txt` works as well as Get-FileHash.
+          $sums = Get-ChildItem dist | ForEach-Object {
             "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)"
-          } | Set-Content -Encoding ascii dist\SHA256SUMS.txt
+          }
+          [IO.File]::WriteAllText("$PWD\dist\SHA256SUMS.txt", ($sums -join "`n") + "`n")
           Get-Content dist\SHA256SUMS.txt
 
       - uses: softprops/action-gh-release@v3
