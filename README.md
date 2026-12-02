@@ -7,7 +7,9 @@ new shortcuts onto it to add them. When you're idle it dims out of the way.
 ![Orbit fan](docs/screenshots/fan.jpg)
 
 Orbit is written in Rust and draws itself with Direct2D and DirectComposition. It is a single
-~1 MB executable that needs no installer and no administrator rights.
+~2 MB executable that needs no administrator rights. Use the installer or just run the `.exe`.
+
+**[Download the latest release](https://github.com/VladoPortos/Icorbit/releases/latest)**
 
 ---
 
@@ -31,7 +33,9 @@ Orbit is written in Rust and draws itself with Direct2D and DirectComposition. I
   press Enter to launch the best match.
 - **Per-item actions.** Rename, change icon, move to a group, pin to Frequent, open file location,
   **restore to desktop**, and remove (with **Undo**).
-- **Missing targets.** If a target disappears, the tile offers Locate… or Remove.
+- **Shortcut repair.** Settings → Data → Check shortcuts lists missing destinations and
+  missing copies. Restore copy recovers the original shortcut with its arguments and working
+  directory. Locate lets you choose a replacement file or folder.
 - **Stays out of the way.**
   - Fades to a dim node after inactivity (the opacity is configurable; 0 % hides it completely).
   - Steps aside for full-screen apps.
@@ -39,7 +43,8 @@ Orbit is written in Rust and draws itself with Direct2D and DirectComposition. I
   - Uses no CPU while idle.
 - **Usage stats.** The Usage tab shows a leaderboard of what you launch, with a per-group split.
 - **Reliable storage.** Changes are saved atomically with a `.bak` fallback, and a corrupt file is
-  set aside instead of crashing Orbit. You can export and import a backup that includes icons.
+  set aside for recovery. Export checks that every managed shortcut and custom icon is readable.
+  Import keeps the previous collection in `orbit.json.pre-import` and preserves its asset files.
 
 ## Screenshots
 
@@ -55,19 +60,38 @@ Orbit is written in Rust and draws itself with Direct2D and DirectComposition. I
 
 ## Getting started
 
-### Requirements
+Orbit runs on Windows 10 and 11 (x64).
 
-- Windows 10 or 11 (x64)
-- [Rust](https://rustup.rs) 1.90 or newer, with the MSVC toolchain (`stable-x86_64-pc-windows-msvc`)
+### Install
 
-### Build and run
+Download from the [latest release](https://github.com/VladoPortos/Icorbit/releases/latest):
+
+- **`orbit-<version>-setup.exe`**: installs for the current user into
+  `%LOCALAPPDATA%\Programs\Orbit` and adds Start menu entries. It doesn't need administrator
+  rights. Upgrading closes a running Orbit for you, and you can uninstall it from
+  *Settings → Apps*.
+- **`orbit-<version>-portable.zip`**: unzip it anywhere and run `orbit.exe`. When upgrading, quit
+  the old Orbit from its tray menu first.
+
+`SHA256SUMS.txt` lists the checksums of both files. The builds aren't code-signed, so Windows
+SmartScreen may say *"Windows protected your PC"* on first run; choose **More info → Run anyway**.
+
+Both install types keep your shortcuts and settings in `%APPDATA%\Orbit`, so switching between
+them keeps your collection.
+
+### Build from source
+
+You need [Rust](https://rustup.rs) 1.90 or newer with the MSVC toolchain
+(`stable-x86_64-pc-windows-msvc`).
 
 ```powershell
-git clone https://gitea.hare-manta.ts.net/vladoportos/Icorbit.git
+git clone https://github.com/VladoPortos/Icorbit.git
 cd Icorbit
 cargo build --release
 .\target\release\orbit.exe
 ```
+
+When upgrading, quit the previous Orbit from its tray menu before starting the new build.
 
 The node appears at the bottom centre of your primary screen. Drag it anywhere; it remembers the
 spot per monitor. Turn on **Settings → Desktop → Launch at sign-in** to start Orbit with Windows.
@@ -98,9 +122,13 @@ If another program already owns Ctrl+Alt+Space, Orbit says so; choose a differen
 | Icon cache | `%LOCALAPPDATA%\Orbit\icon-cache\` |
 | Log | `%LOCALAPPDATA%\Orbit\orbit.log` (capped at 1 MB) |
 
-**Settings → Data → Open folder** opens the data folder. Uninstalling means quitting Orbit,
-turning off *Launch at sign-in* (or deleting the `Orbit` value under
-`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`), and deleting those folders.
+**Settings → Data → Open folder** opens the data folder.
+
+To uninstall the installed version, use *Settings → Apps*. It removes the program and the
+*Launch at sign-in* entry but keeps your collection. To remove the portable version, quit Orbit,
+turn off *Launch at sign-in* (or delete the `Orbit` value under
+`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`), and delete `orbit.exe`. In both cases,
+delete the folders above to remove your data too.
 
 ### Command line
 
@@ -122,7 +150,7 @@ Environment variables:
 
 - `ORBIT_CONFIG_DIR=<dir>` uses a separate collection (and a separate single-instance lock), which
   is handy for experiments.
-- `ORBIT_PERF=1` logs frame timings.
+- `ORBIT_PERF=1` logs animation frame timings and the time from opening to the first presented frame.
 
 ---
 
@@ -141,6 +169,7 @@ src/
     classify.rs      automatic Games / Apps / Files assignment
     search.rs        fuzzy-ish name search
     dedupe.rs        "is this the same target?" key
+    health.rs        Check shortcuts: missing copies and destinations, restore and locate
     settings.rs      all preferences and their defaults
   layout/          pure geometry
     fan.rs           the arc solver (direction, tile count, size, rotation)
@@ -159,8 +188,15 @@ src/
     shortcut.rs      reading .lnk / .url files
     dragdrop.rs      OLE drop target (always LINK/COPY, never MOVE)
     desktop.rs       restore-to-desktop
+    saver.rs         background writer, so a slow disk never stalls the UI
+    accessibility.rs UI Automation for the node, search field and results (AccessKit)
     tray.rs, system.rs, launch.rs, inbox.rs
-tests/             integration tests (store I/O, shortcuts, drag & drop, launching, device loss)
+tests/             integration tests (store I/O, shortcuts, drag & drop, launching, device loss,
+                   backdrop, accessibility)
+installer/
+  orbit.iss        Inno Setup script for the per-user installer
+.github/workflows/
+  build.yml        CI build and test; a version tag publishes a release
 docs/
   spec.md          the original product spec
   verification.md  how each requirement was verified, plus known limitations
@@ -180,7 +216,7 @@ Two design rules make Orbit easy to change safely:
 Build, test and lint:
 
 ```powershell
-cargo test                                  # ~150 unit + integration tests
+cargo test                                  # ~195 unit + integration tests
 cargo clippy --all-targets -- -D warnings   # must be clean
 cargo fmt
 ```
@@ -191,6 +227,21 @@ To check a visual change, render it with `--preview` instead of restarting Orbit
 cargo build --release
 .\target\release\orbit.exe --preview out.png --view grid
 ```
+
+GitHub Actions runs the formatter, Clippy, the unit tests and the tests that don't need a
+desktop (`store_io`, `shortcut_parse`). The other integration tests drive real windows, drag and
+drop and launching, so run the full `cargo test` locally before pushing.
+
+### Making a release
+
+1. Bump `version` in `Cargo.toml`, then run `cargo build` so `Cargo.lock` follows, and commit.
+2. Tag and push: `git tag v0.2.0 && git push origin main v0.2.0`.
+3. The `Build` workflow checks that the tag matches `Cargo.toml`, builds the installer and the
+   portable zip, and publishes them as a GitHub release with generated notes.
+
+To build the installer locally, install [Inno Setup 6](https://jrsoftware.org/isinfo.php) and
+run `ISCC.exe /DAppVersion=0.1.0 installer\orbit.iss` after `cargo build --release`. The setup
+file lands in `target\installer\`.
 
 ### Common tweaks
 
@@ -232,8 +283,8 @@ cargo build --release
 
 ## Known limitations
 
-- Menus and settings are drawn by Orbit itself, so screen readers can't see them yet (no UI
-  Automation provider).
+- The launcher exposes its button, search field and visible results to Windows UI Automation.
+  Custom menus and Settings still lack screen-reader support.
 - Long names are shortened on tiles. The full name, group and launch count show on hover.
 - In tight corners the fan becomes a rotated column rather than a dedicated quarter-arc layout.
 - Windows has no public "drag started" event, so a hidden node is revealed during a drag by a
@@ -242,4 +293,4 @@ cargo build --release
 
 ## License
 
-MIT
+[MIT](LICENSE) © Vladimir Strycek
