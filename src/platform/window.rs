@@ -36,11 +36,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP,
     WS_SYSMENU,
 };
-use windows::core::{Interface, PCWSTR, w};
+use windows::core::{HSTRING, Interface, PCWSTR, w};
 
 use crate::platform::gfx::{Color, Gfx};
 
-pub const CLASS_NAME: PCWSTR = w!("OrbitHost");
 pub const SETTINGS_CLASS: PCWSTR = w!("OrbitSettings");
 
 /// HRESULTs meaning the graphics device is gone and everything must be recreated.
@@ -56,6 +55,14 @@ pub fn is_device_loss(hr: i32) -> bool {
             | DXGI_ERROR_DEVICE_HUNG
             | DXGI_ERROR_DEVICE_RESET
     )
+}
+
+/// True when a failed graphics call (`hr`, if it carried one) means the device must be
+/// recreated. Once the device is removed, objects that depended on it fail with unrelated codes
+/// (a swapchain whose resize failed answers DXGI_ERROR_INVALID_CALL), so the device's own
+/// removed state decides as well.
+pub fn is_gfx_loss(hr: Option<i32>, device_removed: bool) -> bool {
+    device_removed || hr.is_some_and(is_device_loss)
 }
 
 pub struct HostWindow {
@@ -97,7 +104,12 @@ fn make_swapchain(gfx: &Gfx, w: u32, h: u32) -> anyhow::Result<IDXGISwapChain1> 
 
 impl HostWindow {
     /// Creates the (hidden) host window. `user` is passed as the creation parameter.
-    pub fn create(gfx: &Gfx, wndproc: WNDPROC, user: *const c_void) -> anyhow::Result<HostWindow> {
+    pub fn create(
+        gfx: &Gfx,
+        class: &HSTRING,
+        wndproc: WNDPROC,
+        user: *const c_void,
+    ) -> anyhow::Result<HostWindow> {
         // SAFETY: window class registration and creation with valid parameters; DComp objects are
         // reference counted and kept alive by the returned struct.
         unsafe {
@@ -108,14 +120,14 @@ impl HostWindow {
                 hInstance: hinst.into(),
                 hCursor: LoadCursorW(None, IDC_ARROW)?,
                 hIcon: LoadIconW(Some(hinst.into()), PCWSTR(1 as _)).unwrap_or_default(),
-                lpszClassName: CLASS_NAME,
+                lpszClassName: PCWSTR(class.as_ptr()),
                 ..Default::default()
             };
             RegisterClassExW(&wc);
             let hwnd = CreateWindowExW(
                 // Not topmost: at rest the node lives at desktop level, under every window.
                 WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP,
-                CLASS_NAME,
+                class,
                 w!("Orbit"),
                 WS_POPUP,
                 0,

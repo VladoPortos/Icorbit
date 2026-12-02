@@ -9,6 +9,8 @@ license = "MIT"
 build = "build.rs"
 
 [dependencies]
+accesskit = "0.25.2"
+accesskit_windows = "0.35.2"
 anyhow = "1.0.104"
 base64 = "0.23.1"
 dirs = "7.0.0"
@@ -16,6 +18,7 @@ log = "0.4.35"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 simplelog = "0.12.2"
+tempfile = "3.27.0"
 windows-core = "0.62"
 windows-numerics = "0.3"
 
@@ -62,7 +65,6 @@ features = [
 
 [dev-dependencies]
 proptest = "1.12.0"
-tempfile = "3.27.0"
 
 [build-dependencies]
 embed-resource = "3.0.12"

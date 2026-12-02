@@ -127,7 +127,7 @@ fn parses_folder_and_document() {
     fs::create_dir(&sub).unwrap();
     let it = read_dropped(&sub).unwrap();
     assert_eq!(it.name, "Projects");
-    assert!(it.meta.is_dir);
+    assert_eq!(it.meta.is_dir, Some(true));
     assert_eq!(it.target, Target::Path { path: sub.clone() });
     let doc = dir.path().join("report.pdf");
     fs::write(&doc, b"%PDF").unwrap();
@@ -140,4 +140,83 @@ fn parses_folder_and_document() {
 fn missing_path_is_an_error() {
     com();
     assert!(read_dropped(Path::new(r"C:\definitely\not\here.lnk")).is_err());
+}
+
+#[test]
+fn shortcut_check_distinguishes_copy_and_destination_and_restores_original_bytes() {
+    use orbit::model::health::{Problem, restore_copy, scan};
+    use orbit::model::store::Store;
+
+    com();
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("app.exe");
+    fs::write(&target, b"fixture").unwrap();
+    let original = dir.path().join("Working profile.lnk");
+    make_lnk(
+        &original,
+        target.to_str().unwrap(),
+        "--profile work",
+        dir.path().to_str().unwrap(),
+        ("shell32.dll", 4),
+    );
+    let mut store = Store::open(&dir.path().join("orbit"));
+    let id = store
+        .add_batch(vec![read_dropped(&original).unwrap()])
+        .added[0];
+    let Target::Shortcut { managed_path, .. } = &store.item(id).unwrap().target else {
+        panic!()
+    };
+    let copy = store.abs(managed_path);
+    fs::remove_file(&copy).unwrap();
+    fs::remove_file(target).unwrap();
+    let findings = scan(&store.dir, &store.collection.items);
+    assert_eq!(findings.len(), 2);
+    assert_eq!(
+        findings[0].problem,
+        Problem::MissingCopy { can_restore: true }
+    );
+    assert_eq!(findings[1].problem, Problem::MissingTarget);
+    restore_copy(&store, id).unwrap();
+    assert_eq!(fs::read(&copy).unwrap(), fs::read(&original).unwrap());
+    assert!(
+        restore_copy(&store, id).is_err(),
+        "an existing file must survive a retry"
+    );
+    let findings = scan(&store.dir, &store.collection.items);
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0].problem, Problem::MissingTarget);
+}
+
+#[test]
+fn locate_remembers_extensionless_files_and_dotted_folders_after_restart() {
+    use orbit::model::store::Store;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("LICENSE");
+    let folder = dir.path().join("Project.v2");
+    let link_named_folder = dir.path().join("archive.lnk");
+    fs::create_dir(&link_named_folder).unwrap();
+    assert!(matches!(
+        read_dropped(&link_named_folder).unwrap().target,
+        Target::Path { .. }
+    ));
+    fs::write(&file, b"fixture").unwrap();
+    fs::create_dir(&folder).unwrap();
+    let config = dir.path().join("orbit");
+    let mut store = Store::open(&config);
+    let ids = store
+        .add_batch(vec![
+            read_dropped(&file).unwrap(),
+            read_dropped(&folder).unwrap(),
+        ])
+        .added;
+    store.save().unwrap();
+    fs::remove_file(file).unwrap();
+    fs::remove_dir(folder).unwrap();
+    let reopened = Store::open(&config);
+    assert_eq!(reopened.item(ids[0]).unwrap().path_is_dir, Some(false));
+    assert_eq!(reopened.item(ids[1]).unwrap().path_is_dir, Some(true));
+    let mut legacy = serde_json::to_value(reopened.item(ids[0]).unwrap()).unwrap();
+    legacy.as_object_mut().unwrap().remove("path_is_dir");
+    let item: orbit::model::item::Item = serde_json::from_value(legacy).unwrap();
+    assert_eq!(item.path_is_dir, None);
 }

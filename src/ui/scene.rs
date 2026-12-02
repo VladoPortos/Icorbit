@@ -7,8 +7,8 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use crate::anim::{Anim, FOLDED_SCALE, HOVER_MS, Motion, TileAnim, ease_out_cubic};
-use crate::layout::fan::{FanInput, FanLayout, TileSlot};
+use crate::anim::{Anim, FOLDED_SCALE, HOVER_MS, Motion, TileAnim, ease_out_back, ease_out_cubic};
+use crate::layout::fan::{FanInput, FanLayout, HOVER_SCALE, TileSlot};
 use crate::layout::grid::{CELL, CELL_GAP, GridLayout};
 use crate::layout::{PointF, RectF};
 use crate::model::item::{GroupId, ItemId};
@@ -17,8 +17,8 @@ use crate::model::search;
 use crate::model::settings::FanDirection;
 use crate::model::store::Collection;
 use crate::ui::draw::{
-    CaptionVisual, ControlsVisual, Frame, GridCellVisual, GridVisual, MenuRow, MenuVisual,
-    PopoverVisual, TileVisual, ToastVisual,
+    ArcVisual, CaptionVisual, ControlsVisual, Frame, GridCellVisual, GridVisual, MenuRow,
+    MenuVisual, PopoverVisual, TileVisual, ToastVisual,
 };
 use crate::ui::parts;
 use crate::ui::textfield::TextField;
@@ -355,11 +355,26 @@ enum Transition {
     Slide(i32),
 }
 
+/// Where a removed item sat, so Undo can put it back in the same place.
+struct LastRemoved {
+    id: ItemId,
+    list_index: Option<usize>,
+    base_index: Option<usize>,
+    /// The view the positions refer to.
+    tab: Option<TabKind>,
+    searching: bool,
+}
+
 struct Tile {
     id: ItemId,
     slot: TileSlot,
     anim: TileAnim,
     hover: Anim,
+    /// Hover emphasis for the size only: springs slightly past its target on the way in.
+    pop: Anim,
+    /// Offset (DIP) away from a hovered neighbour, making room for its growth.
+    nx: Anim,
+    ny: Anim,
 }
 
 pub struct Scene {
@@ -372,7 +387,7 @@ pub struct Scene {
     labels: HashMap<ItemId, (String, bool)>,
     details: HashMap<ItemId, String>,
     /// Last removed icon and its positions in `list`/`base_list`, for undo.
-    last_removed: Option<(ItemId, Option<usize>, Option<usize>)>,
+    last_removed: Option<LastRemoved>,
     layout: FanLayout,
     page: usize,
     tiles: Vec<Tile>,
@@ -408,8 +423,10 @@ pub struct Scene {
 }
 /// Gap between the node centre and the All-shortcuts panel edge.
 const GRID_NODE_CLEAR: f32 = 44.0;
-/// How far a hover caption may extend beyond the icons it describes (DIP).
+/// How far a hover caption may extend beyond the All-shortcuts panel (DIP).
 const CAPTION_SPILL: f32 = 140.0;
+/// Margin around a caption for its drop shadow.
+const CAPTION_SHADOW: f32 = 18.0;
 
 pub const NODE_FADE_MS: f64 = 400.0;
 pub const TOAST_IN_MS: f64 = 160.0;
@@ -452,6 +469,16 @@ impl Flyer {
 }
 
 const SWAP_MS: f64 = 160.0;
+/// Hover growth with its small overshoot.
+const POP_MS: f64 = 230.0;
+/// How far (DIP) and how fast neighbours move aside for a hovered tile.
+const NUDGE: f32 = 5.0;
+const NUDGE_MS: f64 = 180.0;
+/// Fan tiles smaller than this show no label.
+pub const LABEL_MIN_TILE: f32 = 80.0;
+/// One breath of the resting node, and how often it is redrawn meanwhile.
+const BREATH_PERIOD_MS: f64 = 3600.0;
+const BREATH_FRAME_MS: f64 = 50.0;
 const SLIDE_DIST: f32 = 90.0;
 
 fn approx_measure(s: &str, bold: bool) -> f32 {
@@ -538,6 +565,80 @@ impl Scene {
     pub fn selected_id(&self) -> Option<ItemId> {
         self.selected.and_then(|i| self.tiles.get(i)).map(|t| t.id)
     }
+
+    pub fn search_available(&self) -> bool {
+        self.is_open() && self.menu.is_none() && self.popover.is_none()
+    }
+
+    pub fn focus_search(&mut self) {
+        self.focus = Focus::Search;
+    }
+
+    pub fn replace_search(&mut self, text: &str, now: f64, c: &Collection) {
+        self.focus_search();
+        self.search.set(text);
+        self.search_changed(now, c);
+    }
+
+    /// Search field and browsable result buttons in logical layout coordinates.
+    pub fn accessible_results(&self) -> (RectF, Vec<(ItemId, RectF)>, usize) {
+        if let Some(g) = &self.grid {
+            let layout = self.grid_layout(g, g.scroll.target());
+            let visible = g
+                .ids
+                .iter()
+                .copied()
+                .zip(layout.cells)
+                .filter(|(_, r)| layout.viewport.intersects(r))
+                .collect();
+            (parts::grid_header(layout.panel).0, visible, g.ids.len())
+        } else {
+            let visible = self
+                .tiles
+                .iter()
+                .map(|t| (t.id, t.slot.hover_bounds()))
+                .collect();
+            (
+                parts::controls_parts(self.layout.controls).search,
+                visible,
+                self.list.len(),
+            )
+        }
+    }
+
+    pub fn focus_result(&mut self, id: ItemId, now: f64) -> bool {
+        if let Some(g) = &self.grid {
+            let Some(index) = g.ids.iter().position(|&item| item == id) else {
+                return false;
+            };
+            self.grid_select(index, now);
+        } else {
+            let Some(index) = self.tiles.iter().position(|tile| tile.id == id) else {
+                return false;
+            };
+            self.selected = Some(index);
+            self.apply_selection(now);
+        }
+        self.focus = Focus::Tiles;
+        true
+    }
+
+    /// Highlighted shortcut and its zero-based rank across all pages of results.
+    pub fn active_result(&self) -> Option<(ItemId, usize)> {
+        if let Some(g) = &self.grid {
+            let index = g.selected?;
+            Some((*g.ids.get(index)?, index))
+        } else {
+            Some((
+                self.selected_id()?,
+                self.page * self.capacity() + self.selected?,
+            ))
+        }
+    }
+
+    pub fn result_name(&self, id: ItemId) -> Option<&str> {
+        self.labels.get(&id).map(|(label, _)| label.as_str())
+    }
     pub fn tab_label(&self) -> &str {
         self.tabs.get(self.tab).map_or("", |t| t.1.as_str())
     }
@@ -567,21 +668,29 @@ impl Scene {
         let mut b = RectF::centered(self.env.node, 80.0, 80.0);
         if self.phase != Phase::Resting {
             b = b.union(&self.layout.bounds.inflate(24.0));
-            // Room for the hover caption, which can be wider than a tile and hangs below it.
-            let caption = |r: RectF| {
-                RectF::new(
-                    r.x - CAPTION_SPILL,
-                    r.y,
-                    r.w + 2.0 * CAPTION_SPILL,
-                    r.h + 70.0,
-                )
-                .intersect(&self.env.work_area)
-            };
             if let Some(g) = &self.grid {
+                // Room for the hover caption, which can be wider than a cell and hangs below it.
                 let panel = self.grid_layout(g, 0.0).panel;
-                b = b.union(&panel.inflate(30.0)).union(&caption(panel));
-            } else if !self.layout.slots.is_empty() {
-                b = b.union(&caption(self.layout.tiles_bounds));
+                let caption = RectF::new(
+                    panel.x - CAPTION_SPILL,
+                    panel.y,
+                    panel.w + 2.0 * CAPTION_SPILL,
+                    panel.h + 70.0,
+                );
+                b = b
+                    .union(&panel.inflate(30.0))
+                    .union(&caption.intersect(&self.env.work_area));
+            } else {
+                // Room for the largest caption each tile can show, outside the arc.
+                let out = self.dir();
+                let (w, h) = (parts::CAPTION_MAX_W, parts::CAPTION_H);
+                for s in &self.layout.slots {
+                    let a =
+                        parts::caption_anchor(s.center, s.size * HOVER_SCALE, s.rotation_deg, out);
+                    let c = parts::caption_center(a, out, s.rotation_deg, w, h);
+                    let r = parts::rotated_bounds(c, w, h, s.rotation_deg).inflate(CAPTION_SHADOW);
+                    b = b.union(&r.intersect(&self.env.work_area));
+                }
             }
         }
         if let Some(t) = self.toast_rect() {
@@ -607,13 +716,27 @@ impl Scene {
             let p = t.anim.pos(now);
             t.anim.slide_to(p, 0.8, 0.0, now, self.env.motion);
         }
-        self.last_removed = Some((
+        self.last_removed = Some(LastRemoved {
             id,
-            self.list.iter().position(|&x| x == id),
-            self.base_list.iter().position(|&x| x == id),
-        ));
+            list_index: self.list.iter().position(|&x| x == id),
+            base_index: self.base_list.iter().position(|&x| x == id),
+            tab: self.tabs.get(self.tab).map(|t| t.0.clone()),
+            searching: !self.search.is_empty(),
+        });
         self.list.retain(|&x| x != id);
         self.base_list.retain(|&x| x != id);
+        if self.is_open() && self.grid.is_none() {
+            // Keyboard selection must not stay on the tile that is fading away.
+            if self.selected_id() == Some(id) {
+                self.selected = None;
+                self.apply_selection(now);
+            }
+            // The last item of the last page is gone: step back instead of showing nothing.
+            if self.page > 0 && self.page >= self.pages() {
+                self.page = self.pages() - 1;
+                self.show_page(now, Transition::Swap);
+            }
+        }
         if let Some(g) = &mut self.grid {
             g.all.retain(|&x| x != id);
             g.ids.retain(|&x| x != id);
@@ -628,14 +751,27 @@ impl Scene {
     /// Undo of `remove_item`: the icon returns to where it was (the store already has it back).
     pub fn restore_item(&mut self, id: ItemId, now: f64, c: &Collection) {
         self.refresh_from(c);
-        if let Some((rid, li, bi)) = self.last_removed.take()
-            && rid == id
+        if let Some(r) = self.last_removed.take()
+            && r.id == id
         {
-            if let Some(i) = li {
-                self.list.insert(i.min(self.list.len()), id);
-            }
-            if let Some(i) = bi {
-                self.base_list.insert(i.min(self.base_list.len()), id);
+            let same_view = r.tab == self.tabs.get(self.tab).map(|t| t.0.clone())
+                && r.searching != self.search.is_empty();
+            if same_view {
+                if let Some(i) = r.list_index {
+                    self.list.insert(i.min(self.list.len()), id);
+                }
+                if let Some(i) = r.base_index {
+                    self.base_list.insert(i.min(self.base_list.len()), id);
+                }
+            } else if self.phase != Phase::Resting {
+                // The tab or search changed since the removal, so the remembered positions
+                // belong to another list: rebuild what is showing now instead.
+                self.base_list = self.list_for_tab(c);
+                self.list = if self.search.is_empty() {
+                    self.base_list.clone()
+                } else {
+                    search::search(&c.items, &self.search.text())
+                };
             }
             if self.is_open() && self.grid.is_none() {
                 self.show_page(now, Transition::Swap);
@@ -1199,10 +1335,52 @@ impl Scene {
             .as_ref()
             .and_then(|g| g.press.filter(|_| g.edit_since.is_none()))
             .map(|(_, _, t)| (t + LONG_PRESS_MS - now).max(0.0));
-        [toast, idle, long_press]
+        let breath = self.breathing(now).then_some(BREATH_FRAME_MS);
+        [toast, idle, long_press, breath]
             .into_iter()
             .flatten()
             .min_by(f64::total_cmp)
+    }
+
+    /// The resting node pulses gently for as long as it counts as active (until the idle
+    /// timer dims it), redrawn at a low rate. Never with reduced motion.
+    pub fn breathing(&self, now: f64) -> bool {
+        self.env.motion == Motion::Full
+            && self.phase == Phase::Resting
+            && !self.hidden
+            && !self.hard_hidden
+            && self.menu.is_none()
+            && self.idle_ms > 0.0
+            && now - self.last_activity < self.idle_ms
+    }
+
+    /// The orbit the tiles sit on: traced while the fan opens, then a faint track.
+    fn arc_visual(&self, now: f64) -> Option<ArcVisual> {
+        if self.grid.is_some() || self.layout.arc_radius <= 0.0 {
+            return None;
+        }
+        let progress = self.shading.value(now).clamp(0.0, 1.0);
+        if progress <= 0.0 {
+            return None;
+        }
+        let c = self.layout.arc_center;
+        let axis = self.layout.direction_deg;
+        // Angular extent of the tiles around the fan's axis, plus half a tile each side.
+        let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+        for s in &self.layout.slots {
+            let a = (s.center.y - c.y).atan2(s.center.x - c.x).to_degrees();
+            let rel = (a - axis + 540.0).rem_euclid(360.0) - 180.0;
+            let pad = (s.size * 0.75 / self.layout.arc_radius).to_degrees();
+            lo = lo.min(rel - pad);
+            hi = hi.max(rel + pad);
+        }
+        (lo < hi).then_some(ArcVisual {
+            center: c,
+            radius: self.layout.arc_radius,
+            from_deg: axis + lo,
+            to_deg: axis + hi,
+            progress,
+        })
     }
 
     // ---- idle ----------------------------------------------------------------------------
@@ -1359,7 +1537,9 @@ impl Scene {
             scale,
             opacity,
             hover: 0.0,
+            pop: 0.0,
             label: name,
+            show_label: false,
             missing,
         })
     }
@@ -1492,6 +1672,7 @@ impl Scene {
     /// keeping the selected chip (when it still exists) and the scroll position.
     pub fn groups_changed(&mut self, now: f64, c: &Collection) {
         self.refresh_from(c);
+        self.rebuild_tabs(now, c);
         let Some(g) = &mut self.grid else { return };
         let current = g.chips.get(g.chip).map(|ch| ch.0.clone());
         let scroll = g.scroll.target();
@@ -1845,12 +2026,49 @@ impl Scene {
             .filter(|g| c.items.iter().any(|i| i.group.as_ref() == Some(&g.id)))
     }
 
-    fn capture(&mut self, c: &Collection) {
-        self.tabs = std::iter::once((TabKind::Frequent, "Frequent".to_string()))
+    fn tabs_for(c: &Collection) -> Vec<(TabKind, String)> {
+        std::iter::once((TabKind::Frequent, "Frequent".to_string()))
             .chain(Self::used_groups(c).map(|g| (TabKind::Group(g.id.clone()), g.label.clone())))
-            .collect();
+            .collect()
+    }
+
+    fn capture(&mut self, c: &Collection) {
+        self.tabs = Self::tabs_for(c);
         self.tab = self.tab.min(self.tabs.len() - 1);
         self.refresh_from(c);
+    }
+
+    /// Groups were created, renamed, deleted, filled or emptied while the launcher is open:
+    /// the tab bar follows. A tab whose group is gone falls back to Frequent.
+    fn rebuild_tabs(&mut self, now: f64, c: &Collection) {
+        if self.phase == Phase::Resting {
+            return;
+        }
+        let tabs = Self::tabs_for(c);
+        if tabs == self.tabs {
+            return;
+        }
+        let current = self.tabs.get(self.tab).map(|t| t.0.clone());
+        self.tabs = tabs;
+        if let Some(i) = self
+            .tabs
+            .iter()
+            .position(|t| Some(&t.0) == current.as_ref())
+        {
+            self.tab = i;
+            return;
+        }
+        self.tab = 0;
+        self.base_list = self.list_for_tab(c);
+        // Behind All shortcuts or a search the fan shows something else; it picks the new
+        // list up when it returns.
+        if self.grid.is_none() && self.search.is_empty() {
+            self.list = self.base_list.clone();
+            self.relayout();
+            self.page = 0;
+            self.selected = None;
+            self.show_page(now, Transition::Swap);
+        }
     }
 
     fn list_for_tab(&self, c: &Collection) -> Vec<ItemId> {
@@ -1910,7 +2128,9 @@ impl Scene {
                     name: "New group".into(),
                     detail: String::new(),
                     anchor: PointF::new(r.center().x, r.bottom() + 6.0),
-                    above: false,
+                    out: PointF::new(0.0, 1.0),
+                    rotation_deg: 0.0,
+                    id: None,
                     alpha: 1.0,
                 });
             }
@@ -1928,7 +2148,9 @@ impl Scene {
                 name: name(id)?,
                 detail: detail(id),
                 anchor: PointF::new(cell.center().x, cell.bottom() + 6.0),
-                above: false,
+                out: PointF::new(0.0, 1.0),
+                rotation_deg: 0.0,
+                id: Some(*id),
                 alpha: g.alpha.value(now).clamp(0.0, 1.0),
             });
         }
@@ -1937,20 +2159,17 @@ impl Scene {
         if hover < 0.05 || self.phase == Phase::Closing {
             return None;
         }
-        let c = t.anim.pos(now);
-        let half = t.slot.size * t.anim.scale.value(now) * 0.62;
-        // Outside the arc (away from the controls) when the fan opens upwards.
-        let above = self.dir().y < -0.3;
-        let y = if above {
-            c.y - half - 10.0
-        } else {
-            c.y + half + 10.0
-        };
+        // Outside the arc (away from the node and controls) and tilted like the tile, so it
+        // lines up with its icon and never lands on a neighbour.
+        let out = self.dir();
+        let side = t.slot.size * t.anim.scale.value(now) * HOVER_SCALE;
         Some(CaptionVisual {
             name: name(&t.id)?,
             detail: detail(&t.id),
-            anchor: PointF::new(c.x, y),
-            above,
+            anchor: parts::caption_anchor(t.anim.pos(now), side, t.slot.rotation_deg, out),
+            out,
+            rotation_deg: t.slot.rotation_deg,
+            id: Some(t.id),
             alpha: hover,
         })
     }
@@ -1975,6 +2194,15 @@ impl Scene {
                 let n = self.tiles.len();
                 for (i, t) in self.tiles.iter_mut().enumerate() {
                     t.anim.open_to(t.slot.center, 1.0, i, n, now, motion);
+                }
+                // All shortcuts was fading out with the fan: bring it back instead of
+                // leaving an invisible panel that still takes the input.
+                if let Some(g) = &mut self.grid {
+                    g.alpha.animate(1.0, now, 0.0, 180.0, ease_out_cubic);
+                    self.shading.animate(1.0, now, 0.0, 280.0, ease_out_cubic);
+                    self.focus = Focus::Search;
+                    self.phase = Phase::Opening;
+                    return;
                 }
             }
             Phase::Resting => {
@@ -2018,6 +2246,9 @@ impl Scene {
         for (i, t) in self.tiles.iter_mut().enumerate() {
             t.anim.close_to(self.env.node, i, n, now, motion);
             t.hover.animate(0.0, now, 0.0, HOVER_MS, ease_out_cubic);
+            t.pop.animate(0.0, now, 0.0, HOVER_MS, ease_out_cubic);
+            t.nx.animate(0.0, now, 0.0, HOVER_MS, ease_out_cubic);
+            t.ny.animate(0.0, now, 0.0, HOVER_MS, ease_out_cubic);
         }
         for t in &mut self.leaving {
             t.anim.opacity.animate(0.0, now, 0.0, 80.0, ease_out_cubic);
@@ -2038,10 +2269,13 @@ impl Scene {
     /// Advances phase transitions; returns true while anything is still animating.
     pub fn tick(&mut self, now: f64) -> bool {
         self.leaving.retain(|t| !t.anim.done(now));
-        let tiles_done = self
-            .tiles
-            .iter()
-            .all(|t| t.anim.done(now) && t.hover.done(now));
+        let tiles_done = self.tiles.iter().all(|t| {
+            t.anim.done(now)
+                && t.hover.done(now)
+                && t.pop.done(now)
+                && t.nx.done(now)
+                && t.ny.done(now)
+        });
         let ui_done = self.controls_alpha.done(now)
             && self.shading.done(now)
             && self
@@ -2182,6 +2416,9 @@ impl Scene {
                     slot,
                     anim,
                     hover: Anim::new(0.0),
+                    pop: Anim::new(0.0),
+                    nx: Anim::new(0.0),
+                    ny: Anim::new(0.0),
                 }
             })
             .collect();
@@ -2234,27 +2471,51 @@ impl Scene {
             Some(Hot::Tile(i)) => Some(i),
             _ => None,
         };
+        let full = self.env.motion == Motion::Full;
+        // The emphasised tile (pointer first, else keyboard) pushes its neighbours aside a
+        // little, so its growth does not close the gaps.
+        let lead = hot_tile
+            .or(self.selected)
+            .and_then(|i| self.tiles.get(i))
+            .map(|t| (t.id, t.slot.center, t.slot.size));
         for (i, t) in self.tiles.iter_mut().enumerate() {
             let on = Some(i) == self.selected || Some(i) == hot_tile;
             let target = if on { 1.0 } else { 0.0 };
             if t.hover.target() != target {
                 t.hover.animate(target, now, 0.0, HOVER_MS, ease_out_cubic);
+                if on && full {
+                    t.pop.animate(1.0, now, 0.0, POP_MS, ease_out_back);
+                } else {
+                    t.pop.animate(target, now, 0.0, HOVER_MS, ease_out_cubic);
+                }
+            }
+            let (nx, ny) = match lead {
+                Some((id, c, size)) if full && id != t.id => {
+                    let (dx, dy) = (t.slot.center.x - c.x, t.slot.center.y - c.y);
+                    let d = (dx * dx + dy * dy).sqrt().max(1.0);
+                    // Full push for the direct neighbours, fading out over two tile widths.
+                    let k = NUDGE * (1.0 - (d - size) / (size * 1.6)).clamp(0.0, 1.0);
+                    (dx / d * k, dy / d * k)
+                }
+                _ => (0.0, 0.0),
+            };
+            if t.nx.target() != nx || t.ny.target() != ny {
+                t.nx.animate(nx, now, 0.0, NUDGE_MS, ease_out_cubic);
+                t.ny.animate(ny, now, 0.0, NUDGE_MS, ease_out_cubic);
             }
         }
     }
 
-    /// Tile indices sorted left-to-right (or along the fan's perpendicular).
+    /// Tile indices sorted left-to-right (top-to-bottom for a fan that opens sideways).
     fn visual_order(&self) -> Vec<usize> {
         let perp = self.perp();
+        let across = perp.x.abs() >= perp.y.abs();
         let mut v: Vec<usize> = (0..self.tiles.len()).collect();
         let key = |i: usize| {
             let c = self.tiles[i].slot.center;
-            c.x * perp.x + c.y * perp.y
+            if across { c.x } else { c.y }
         };
-        v.sort_by(|a, b| key(*b).total_cmp(&key(*a)));
-        if perp.x < 0.0 {
-            v.reverse()
-        }
+        v.sort_by(|a, b| key(*a).total_cmp(&key(*b)));
         v
     }
 
@@ -2679,6 +2940,36 @@ impl Scene {
         if self.popover.is_some() {
             return self.popover_key(key, mods);
         }
+        // Keep the caret in the edit field while browsing matches in search rank order.
+        if self.focus == Focus::Search
+            && !self.search.is_empty()
+            && matches!(key, Key::Up | Key::Down)
+        {
+            let (current, count) = if let Some(g) = &self.grid {
+                (g.selected.unwrap_or(0), g.ids.len())
+            } else {
+                (
+                    self.page * self.capacity() + self.selected.unwrap_or(0),
+                    self.list.len(),
+                )
+            };
+            if count > 0 {
+                let next = if key == Key::Up {
+                    current.saturating_sub(1)
+                } else {
+                    (current + 1).min(count - 1)
+                };
+                if self.grid.is_some() {
+                    self.grid_select(next, now);
+                } else {
+                    let capacity = self.capacity().max(1);
+                    self.set_page(next / capacity, now);
+                    self.selected = Some(next % capacity);
+                    self.apply_selection(now);
+                }
+            }
+            return SceneAction::None;
+        }
         if self.grid.is_some() {
             return self.grid_key(key, mods, now, c);
         }
@@ -2827,15 +3118,19 @@ impl Scene {
         };
         let visual = |t: &Tile| {
             let (name, missing) = label(t.id);
+            let at = t.anim.pos(now);
             TileVisual {
                 id: t.id,
-                center: t.anim.pos(now),
+                center: PointF::new(at.x + t.nx.value(now), at.y + t.ny.value(now)),
                 size: t.slot.size,
                 rotation_deg: t.slot.rotation_deg,
                 scale: t.anim.scale.value(now),
                 opacity: t.anim.opacity.value(now).clamp(0.0, 1.0),
                 hover: t.hover.value(now).clamp(0.0, 1.0),
+                pop: t.pop.value(now),
                 label: name,
+                // Small tiles show the icon alone (larger); the name is in the hover caption.
+                show_label: t.slot.size >= LABEL_MIN_TILE,
                 missing,
             }
         };
@@ -2886,6 +3181,12 @@ impl Scene {
             shading: self.shading.value(now).clamp(0.0, 1.0),
             direction_deg: self.layout.direction_deg,
             reach,
+            // Set by whoever has a backdrop to put behind the surfaces.
+            glass: 0.0,
+            node_breath: self.breathing(now).then(|| {
+                0.5 - 0.5 * ((now / BREATH_PERIOD_MS) * std::f64::consts::TAU).cos() as f32
+            }),
+            arc: self.arc_visual(now),
             tiles,
             controls,
             page: (self.pages() > 1 && self.grid.is_none()).then(|| {
@@ -3052,6 +3353,7 @@ mod tests {
             },
             added_seq: id,
             origin: None,
+            path_is_dir: None,
             missing: false,
         }
     }
@@ -4001,6 +4303,138 @@ mod tests {
         assert_eq!(cap.name, "App 2");
         assert!(cap.detail.contains("Unsorted") && cap.detail.contains("opened 98×"));
         assert!(cap.anchor.y >= cell.bottom());
+    }
+
+    #[test]
+    fn fan_caption_tilts_with_its_tile_and_fits_in_the_window() {
+        let c = coll(11);
+        let mut s = opened(&c);
+        let bounds = s.bounds();
+        let node = s.env().node;
+        for id in s.visible_ids() {
+            let centre = s.tile_center(id, DONE).unwrap();
+            s.on_mouse_move(centre, DONE);
+            let t = DONE + HOVER_MS + 1.0;
+            s.tick(t);
+            let slot = *s
+                .tiles
+                .iter()
+                .find(|x| x.id == id)
+                .map(|x| &x.slot)
+                .unwrap();
+            let cap = s.frame(t).caption.expect("caption");
+            assert!((cap.rotation_deg - slot.rotation_deg).abs() < 0.01);
+            // Beyond the tile, on the far side from the node.
+            assert!(cap.anchor.dist(node) > centre.dist(node) + slot.size / 2.0);
+            // The widest caption this tile can show lies inside the window.
+            let (w, h) = (parts::CAPTION_MAX_W, parts::CAPTION_H);
+            let mid = parts::caption_center(cap.anchor, cap.out, cap.rotation_deg, w, h);
+            let hull = parts::rotated_bounds(mid, w, h, cap.rotation_deg);
+            assert!(
+                bounds.contains_rect(&hull),
+                "{id:?}: {hull:?} in {bounds:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn tabs_follow_group_changes_while_open() {
+        let mut c = Collection {
+            items: vec![item(1, "A", 5, Some("games")), item(2, "B", 4, None)],
+            ..Collection::default()
+        };
+        let mut s = opened(&c);
+        s.on_key(Key::Tab, Mods::default(), DONE, &c);
+        assert_eq!(s.tab_label(), "Games");
+        // The group loses its only item: its tab goes and the fan falls back to Frequent.
+        c.items[0].group = None;
+        s.groups_changed(DONE, &c);
+        assert_eq!(s.tabs.len(), 1);
+        assert_eq!(s.tab_label(), "Frequent");
+        assert_eq!(s.visible_ids().len(), 2);
+        // A group that gets its first item appears without reopening.
+        c.items[1].group = Some(GroupId::new("apps"));
+        s.groups_changed(DONE, &c);
+        assert_eq!(s.tabs.len(), 2);
+        assert_eq!(s.tab_label(), "Frequent");
+    }
+
+    #[test]
+    fn undo_after_switching_tab_stays_out_of_the_other_list() {
+        let mut c = Collection {
+            items: vec![
+                item(1, "A", 9, None),
+                item(2, "B", 8, None),
+                item(3, "G1", 7, Some("games")),
+                item(4, "G2", 6, Some("games")),
+            ],
+            ..Collection::default()
+        };
+        let mut s = opened(&c);
+        let removed = c.items.remove(0);
+        s.remove_item(ItemId(1), DONE);
+        s.on_key(Key::Tab, Mods::default(), DONE, &c);
+        assert_eq!(s.tab_label(), "Games");
+        c.items.insert(0, removed);
+        s.restore_item(ItemId(1), DONE + 10.0, &c);
+        assert_eq!(s.list, vec![ItemId(3), ItemId(4)], "Games is unchanged");
+    }
+
+    #[test]
+    fn removing_the_only_item_of_the_last_page_steps_back() {
+        let games = |n: u64| Collection {
+            items: (1..=n)
+                .map(|i| item(i, &format!("Game {i}"), 0, Some("games")))
+                .collect(),
+            ..Collection::default()
+        };
+        let c = games(30);
+        let mut s = opened(&c);
+        s.on_key(Key::Tab, Mods::default(), DONE, &c);
+        let last_page = s.pages() - 1;
+        assert!(last_page >= 1);
+        for _ in 0..last_page {
+            s.on_key(Key::PageDown, Mods::default(), DONE, &c);
+        }
+        assert_eq!(s.page(), last_page);
+        // Empty the last page one item at a time.
+        let on_page = s.visible_ids();
+        for (i, id) in on_page.iter().enumerate() {
+            assert_eq!(s.page(), last_page, "still there after {i} removals");
+            s.remove_item(*id, DONE);
+        }
+        assert_eq!(s.page(), last_page - 1, "stepped back to a page with items");
+        assert_eq!(s.visible_ids().len(), s.capacity());
+    }
+
+    #[test]
+    fn right_arrow_selects_the_tile_to_the_right() {
+        let c = coll(7);
+        let mut s = opened(&c);
+        let m = Mods::default();
+        let x = |s: &Scene| s.tile_center(s.selected_id().unwrap(), DONE).unwrap().x;
+        s.on_key(Key::Up, m, DONE, &c);
+        let start = x(&s);
+        s.on_key(Key::Right, m, DONE, &c);
+        assert!(x(&s) > start, "Right moved from {start} to {}", x(&s));
+        s.on_key(Key::Left, m, DONE, &c);
+        s.on_key(Key::Left, m, DONE, &c);
+        assert!(x(&s) < start, "Left moved from {start} to {}", x(&s));
+    }
+
+    #[test]
+    fn reopening_while_all_shortcuts_closes_brings_the_panel_back() {
+        let c = coll(6);
+        let (mut s, t) = grid_open(&c);
+        s.close(t);
+        s.open(&c, t + 20.0, false);
+        s.tick(t + 2000.0);
+        let f = s.frame(t + 2000.0);
+        assert!(
+            f.grid.is_some_and(|g| g.alpha > 0.99),
+            "panel visible again"
+        );
+        assert!(f.controls.is_none(), "fan controls stay hidden behind it");
     }
 
     #[test]

@@ -31,6 +31,26 @@ pub fn ease_out_back_soft(t: f32) -> f32 {
     1.0 + (S + 1.0) * u * u * u + S * u * u
 }
 
+/// Springy arrival for tiles unfolding from the node: about 4.5 % past the target, then back.
+pub fn ease_out_spring(t: f32) -> f32 {
+    back(t, 1.1)
+}
+/// The classic "back" ease-out (about 10 % overshoot), for small hover growth.
+pub fn ease_out_back(t: f32) -> f32 {
+    back(t, 1.70158)
+}
+fn back(t: f32, s: f32) -> f32 {
+    // Exact at the ends, so a waiting tile sits precisely on its start position.
+    if t <= 0.0 {
+        return 0.0;
+    }
+    if t >= 1.0 {
+        return 1.0;
+    }
+    let u = t - 1.0;
+    1.0 + (s + 1.0) * u * u * u + s * u * u
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Anim {
     from: f32,
@@ -141,7 +161,7 @@ impl TileAnim {
         match motion {
             Motion::Full => {
                 let delay = stagger(i, n, OPEN_MS, OPEN_TILE_MS);
-                self.move_to(dst, scale, now, delay, OPEN_TILE_MS, ease_out_back_soft);
+                self.move_to(dst, scale, now, delay, OPEN_TILE_MS, ease_out_spring);
                 self.opacity
                     .animate(1.0, now, delay, OPEN_TILE_MS * 0.6, ease_out_cubic);
             }
@@ -191,9 +211,21 @@ mod tests {
 
     #[test]
     fn easing_endpoints_and_soft_overshoot() {
-        for f in [ease_out_cubic, ease_in_cubic, ease_out_back_soft, linear] {
+        for f in [
+            ease_out_cubic,
+            ease_in_cubic,
+            ease_out_back_soft,
+            ease_out_spring,
+            ease_out_back,
+            linear,
+        ] {
             assert!(f(0.0).abs() < 1e-6 && (f(1.0) - 1.0).abs() < 1e-6);
         }
+        let peak = |f: Ease| (0..=1000).map(|i| f(i as f32 / 1000.0)).fold(0.0, f32::max);
+        let spring = peak(ease_out_spring);
+        assert!(spring > 1.03 && spring <= 1.06, "spring overshoot {spring}");
+        let back = peak(ease_out_back);
+        assert!(back > 1.08 && back <= 1.11, "back overshoot {back}");
         let peak = (0..=1000)
             .map(|i| ease_out_back_soft(i as f32 / 1000.0))
             .fold(0.0, f32::max);

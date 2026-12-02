@@ -110,39 +110,43 @@ impl Tray {
 
     /// Shows a popup menu at the cursor; returns the chosen id.
     pub fn menu(&self, items: &[MenuItem]) -> Option<u32> {
-        // SAFETY: standard popup-menu sequence; the menu is destroyed before returning.
-        unsafe {
-            let m = CreatePopupMenu().ok()?;
-            for it in items {
-                match it {
-                    MenuItem::Item { id, label, enabled } => {
-                        let flags = if *enabled {
-                            MF_STRING
-                        } else {
-                            MF_STRING | MF_GRAYED
-                        };
-                        let _ = AppendMenuW(m, flags, *id as usize, &HSTRING::from(*label));
-                    }
-                    MenuItem::Separator => {
-                        let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
-                    }
+        popup_menu(self.hwnd, items)
+    }
+}
+
+pub fn popup_menu(owner: HWND, items: &[MenuItem]) -> Option<u32> {
+    // SAFETY: standard popup-menu sequence; the menu is destroyed before returning.
+    unsafe {
+        let m = CreatePopupMenu().ok()?;
+        for it in items {
+            match it {
+                MenuItem::Item { id, label, enabled } => {
+                    let flags = if *enabled {
+                        MF_STRING
+                    } else {
+                        MF_STRING | MF_GRAYED
+                    };
+                    let _ = AppendMenuW(m, flags, *id as usize, &HSTRING::from(*label));
+                }
+                MenuItem::Separator => {
+                    let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
                 }
             }
-            let mut pt = POINT::default();
-            let _ = GetCursorPos(&mut pt);
-            let _ = SetForegroundWindow(self.hwnd);
-            let cmd = TrackPopupMenu(
-                m,
-                TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN,
-                pt.x,
-                pt.y,
-                None,
-                self.hwnd,
-                None,
-            );
-            let _ = PostMessageW(Some(self.hwnd), WM_NULL, WPARAM(0), LPARAM(0));
-            let _ = DestroyMenu(m);
-            (cmd.0 > 0).then_some(cmd.0 as u32)
         }
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let _ = SetForegroundWindow(owner);
+        let cmd = TrackPopupMenu(
+            m,
+            TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN,
+            pt.x,
+            pt.y,
+            None,
+            owner,
+            None,
+        );
+        let _ = PostMessageW(Some(owner), WM_NULL, WPARAM(0), LPARAM(0));
+        let _ = DestroyMenu(m);
+        (cmd.0 > 0).then_some(cmd.0 as u32)
     }
 }

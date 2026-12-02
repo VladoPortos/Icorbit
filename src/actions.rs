@@ -1,6 +1,6 @@
 //! Operations that combine the store with a platform side effect.
 
-use crate::model::item::ItemId;
+use crate::model::item::{ItemId, Target};
 use crate::model::store::{AddReport, Store};
 
 fn name_list(names: &[String]) -> String {
@@ -48,20 +48,33 @@ pub fn activate(
     now_secs: i64,
     launch: impl FnOnce(&LaunchSpec) -> Result<(), LaunchError>,
 ) -> Result<(), LaunchError> {
-    let item = store.item(id).ok_or_else(|| LaunchError {
-        code: 0,
-        message: "This shortcut is no longer in Orbit.".into(),
-    })?;
-    let spec = LaunchSpec::for_target(&item.target, &store.dir);
-    launch(&spec)?;
-    if let Some(it) = store.item_mut(id) {
-        it.usage.count += 1;
-        it.usage.last_used = Some(now_secs);
-    }
+    let target = launch_target(store, id)?;
+    launch(&LaunchSpec::for_target(&target, &store.dir))?;
+    record_launch(store, id, now_secs);
     if let Err(e) = store.save() {
         log::error!("saving usage failed: {e:#}");
     }
     Ok(())
+}
+
+/// What launching `id` opens. The app resolves and starts it off the UI thread, since both
+/// can wait on a slow or unreachable drive.
+pub fn launch_target(store: &Store, id: ItemId) -> Result<Target, LaunchError> {
+    store
+        .item(id)
+        .map(|i| i.target.clone())
+        .ok_or_else(|| LaunchError {
+            code: 0,
+            message: "This shortcut is no longer in Orbit.".into(),
+        })
+}
+
+/// Counts a launch Windows accepted. The caller saves.
+pub fn record_launch(store: &mut Store, id: ItemId, now_secs: i64) {
+    if let Some(it) = store.item_mut(id) {
+        it.usage.count += 1;
+        it.usage.last_used = Some(now_secs);
+    }
 }
 
 #[cfg(test)]

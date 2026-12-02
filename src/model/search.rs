@@ -69,6 +69,7 @@ mod tests {
             usage: Usage::default(),
             added_seq: id,
             origin: None,
+            path_is_dir: None,
             missing: false,
         }
     }

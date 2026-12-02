@@ -1,7 +1,7 @@
 //! Sub-rects of the controls block (tabs, search, "All shortcuts"), shared by drawing and
 //! hit-testing. Pure: text widths are passed in.
 
-use crate::layout::RectF;
+use crate::layout::{PointF, RectF};
 
 pub const TABS_H: f32 = 36.0;
 pub const TAB_PAD: f32 = 20.0;
@@ -104,9 +104,81 @@ pub fn grid_header(panel: RectF) -> (RectF, RectF) {
     (search, chips)
 }
 
+/// Widest a hover caption pill gets; longer names are ellipsised.
+pub const CAPTION_MAX_W: f32 = 300.0;
+/// Caption pill height with and without the detail line.
+pub const CAPTION_H: f32 = 44.0;
+pub const CAPTION_H_SINGLE: f32 = 28.0;
+/// Gap between an icon's edge and its caption.
+pub const CAPTION_GAP: f32 = 13.0;
+
+/// `v` turned by `deg` degrees (clockwise on screen, y down).
+pub fn rotate(v: PointF, deg: f32) -> PointF {
+    let (s, c) = deg.to_radians().sin_cos();
+    PointF::new(v.x * c - v.y * s, v.x * s + v.y * c)
+}
+
+/// Point just outside a tile (centre `c`, drawn side `side`, tilted by `rotation_deg`) on the
+/// side its untilted frame calls `out` (unit vector): where the tile's caption attaches.
+pub fn caption_anchor(c: PointF, side: f32, rotation_deg: f32, out: PointF) -> PointF {
+    let reach = side / 2.0 * (out.x.abs() + out.y.abs()) + CAPTION_GAP;
+    let o = rotate(out, rotation_deg);
+    PointF::new(c.x + o.x * reach, c.y + o.y * reach)
+}
+
+/// Centre of a `w`×`h` caption pill tilted by `rotation_deg` whose near edge touches `anchor`
+/// and which extends from there along `out` (unit vector in the pill's untilted frame).
+pub fn caption_center(anchor: PointF, out: PointF, rotation_deg: f32, w: f32, h: f32) -> PointF {
+    let reach = out.x.abs() * w / 2.0 + out.y.abs() * h / 2.0;
+    let o = rotate(out, rotation_deg);
+    PointF::new(anchor.x + o.x * reach, anchor.y + o.y * reach)
+}
+
+/// Axis-aligned bounds of a `w`×`h` rect centred on `c` and rotated by `rotation_deg`.
+pub fn rotated_bounds(c: PointF, w: f32, h: f32, rotation_deg: f32) -> RectF {
+    let (s, k) = rotation_deg.to_radians().sin_cos();
+    RectF::centered(c, w * k.abs() + h * s.abs(), w * s.abs() + h * k.abs())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn caption_follows_the_tilt_of_its_tile() {
+        let c = PointF::new(500.0, 500.0);
+        let up = PointF::new(0.0, -1.0);
+        // Upright tile, fan opening upwards: the caption sits centred straight above it.
+        let a = caption_anchor(c, 100.0, 0.0, up);
+        assert!((a.x - 500.0).abs() < 0.01 && (a.y - (450.0 - CAPTION_GAP)).abs() < 0.01);
+        let m = caption_center(a, up, 0.0, 200.0, CAPTION_H);
+        assert!((m.x - 500.0).abs() < 0.01);
+        assert!((m.y - (a.y - CAPTION_H / 2.0)).abs() < 0.01);
+        // Tilted clockwise: the caption swings to the right with the tile's own "up" and
+        // keeps the same clearance from the tile centre.
+        let a30 = caption_anchor(c, 100.0, 30.0, up);
+        assert!(a30.x > 500.0 && a30.y < 500.0);
+        assert!((a30.dist(c) - a.dist(c)).abs() < 0.01);
+        let m30 = caption_center(a30, up, 30.0, 200.0, CAPTION_H);
+        assert!((m30.dist(c) - m.dist(c)).abs() < 0.01);
+        // Sideways fan: the pill extends by half its width instead of half its height.
+        let right = PointF::new(1.0, 0.0);
+        let ar = caption_anchor(c, 100.0, 0.0, right);
+        let mr = caption_center(ar, right, 0.0, 200.0, CAPTION_H);
+        assert!((mr.x - (550.0 + CAPTION_GAP + 100.0)).abs() < 0.01 && (mr.y - 500.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn rotated_bounds_cover_the_tilted_rect() {
+        let c = PointF::new(0.0, 0.0);
+        let b = rotated_bounds(c, 200.0, 40.0, 0.0);
+        assert!((b.w - 200.0).abs() < 0.01 && (b.h - 40.0).abs() < 0.01);
+        let b = rotated_bounds(c, 200.0, 40.0, 90.0);
+        assert!((b.w - 40.0).abs() < 0.01 && (b.h - 200.0).abs() < 0.01);
+        let b = rotated_bounds(c, 200.0, 40.0, -30.0);
+        assert!(b.w < 200.0 + 40.0 && b.h > 40.0 && b.h < 200.0);
+        assert!((b.center().x).abs() < 0.01);
+    }
 
     #[test]
     fn chips_flow_left_and_wrap_overflow() {

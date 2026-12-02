@@ -19,7 +19,8 @@ fn rebuild_on_new_device_keeps_the_same_window_and_renders() {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
     let gfx = Gfx::new().unwrap();
-    let mut win = HostWindow::create(&gfx, Some(def_proc), std::ptr::null()).unwrap();
+    let class = windows::core::HSTRING::from("OrbitTestRebuild");
+    let mut win = HostWindow::create(&gfx, &class, Some(def_proc), std::ptr::null()).unwrap();
     let hwnd = win.hwnd;
     win.set_bounds(
         &gfx,
@@ -56,4 +57,27 @@ fn device_loss_codes_are_recognised() {
     assert!(is_device_loss(0x887A_0005u32 as i32)); // DXGI_ERROR_DEVICE_REMOVED
     assert!(is_device_loss(0x887A_0007u32 as i32)); // DXGI_ERROR_DEVICE_RESET
     assert!(!is_device_loss(0x8007_0057u32 as i32)); // E_INVALIDARG
+}
+
+#[test]
+fn any_failure_on_a_removed_device_is_device_loss() {
+    use orbit::platform::window::is_gfx_loss;
+    const DXGI_ERROR_INVALID_CALL: i32 = 0x887A_0001u32 as i32;
+    // Seen after a display power-off: the swapchain resize failed with DEVICE_REMOVED and every
+    // later render failed with INVALID_CALL, which alone does not look like device loss.
+    assert!(is_gfx_loss(Some(DXGI_ERROR_INVALID_CALL), true));
+    assert!(is_gfx_loss(None, true));
+    assert!(is_gfx_loss(Some(0x887A_0005u32 as i32), false));
+    assert!(!is_gfx_loss(Some(DXGI_ERROR_INVALID_CALL), false));
+    assert!(!is_gfx_loss(None, false));
+}
+
+#[test]
+fn a_fresh_device_is_not_removed() {
+    // SAFETY: test-thread COM init (Gfx::new needs it).
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
+    let gfx = Gfx::new().unwrap();
+    assert!(!gfx.device_removed());
 }

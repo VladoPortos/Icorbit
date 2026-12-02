@@ -33,6 +33,11 @@ impl TextField {
         (a != self.caret).then(|| (a.min(self.caret), a.max(self.caret)))
     }
 
+    pub fn set_selection(&mut self, anchor: usize, caret: usize) {
+        self.caret = caret.min(self.chars.len());
+        self.anchor = Some(anchor.min(self.chars.len()));
+    }
+
     fn delete_selection(&mut self) -> bool {
         let Some((s, e)) = self.selection() else {
             self.anchor = None;

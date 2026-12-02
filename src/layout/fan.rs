@@ -86,6 +86,9 @@ pub struct FanLayout {
     pub tiles_bounds: RectF,
     /// Everything: node, controls and tiles at hover scale.
     pub bounds: RectF,
+    /// The circle the tile centres lie on (radius 0 without tiles).
+    pub arc_center: PointF,
+    pub arc_radius: f32,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -265,6 +268,8 @@ impl Attempt<'_> {
             controls,
             tiles_bounds,
             bounds,
+            arc_center: arc_c,
+            arc_radius: if self.n == 0 { 0.0 } else { radius },
         })
     }
 }
@@ -412,6 +417,8 @@ impl FanLayout {
             controls,
             tiles_bounds: RectF::centered(inp.node_center, 0.0, 0.0),
             bounds: controls.union(&RectF::centered(inp.node_center, NODE_SIZE, NODE_SIZE)),
+            arc_center: inp.node_center,
+            arc_radius: 0.0,
         }
     }
 }

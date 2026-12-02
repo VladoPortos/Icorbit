@@ -182,6 +182,9 @@ pub enum Kind {
     Hotkey,
     ResetUsage,
     RestoreDesktop,
+    CheckShortcuts,
+    RestoreCopy(ItemId),
+    LocateTarget(ItemId),
     Backup,
     OpenDataFolder,
     Group(GroupId),
@@ -213,6 +216,9 @@ pub enum SettingsAction {
     HotkeyChanged,
     ResetUsage,
     RestoreAllToDesktop,
+    CheckShortcuts,
+    RestoreCopy(ItemId),
+    LocateTarget(ItemId),
     Export,
     Import,
     DeleteGroup(GroupId),
@@ -386,6 +392,11 @@ fn pages(c: &Collection, usage: &UsageStats) -> Vec<Vec<Row>> {
             Some("Settings, shortcut copies and icon cache"),
             Kind::OpenDataFolder,
         ),
+        row(
+            "Shortcut health",
+            Some("Check local copies and destinations"),
+            Kind::CheckShortcuts,
+        ),
     ];
     vec![general, desktop, groups, usage_rows, data]
 }
@@ -421,6 +432,24 @@ impl SettingsView {
         if self.focus >= self.rows().len() || !focusable(&self.rows()[self.focus].kind) {
             self.focus = self.first_focusable();
         }
+    }
+
+    /// Replace the previous scan's rows while keeping keyboard focus on a valid control.
+    pub fn show_shortcut_check(&mut self, status: &str, findings: Vec<Row>) {
+        let page = &mut self.pages[Tab::Data as usize];
+        let check = page
+            .iter()
+            .position(|r| r.kind == Kind::CheckShortcuts)
+            .unwrap();
+        page.truncate(check + 1);
+        page[check].hint = Some(status.into());
+        page.extend(findings);
+        if self.tab() == Tab::Data
+            && (self.focus >= self.rows().len() || !focusable(&self.rows()[self.focus].kind))
+        {
+            self.focus = check;
+        }
+        self.hover = None;
     }
 
     fn first_focusable(&self) -> usize {
@@ -547,7 +576,13 @@ impl SettingsView {
             (Kind::Group(_), Part::Main) => {
                 Some(RectF::new(r.x + 10.0, cy - 17.0, r.w - 218.0, 34.0))
             }
-            (Kind::OpenDataFolder, Part::Main) => Some(at(180.0, 34.0, 0.0)),
+            (
+                Kind::OpenDataFolder
+                | Kind::CheckShortcuts
+                | Kind::RestoreCopy(_)
+                | Kind::LocateTarget(_),
+                Part::Main,
+            ) => Some(at(180.0, 34.0, 0.0)),
             // While naming a new group the row is a text field; otherwise a button.
             (Kind::AddGroup, Part::Main) if self.adding_group() => {
                 Some(RectF::new(r.x + 10.0, cy - 17.0, r.w - 22.0, 34.0))
@@ -704,6 +739,9 @@ impl SettingsView {
                 self.editing = Some((g, f));
                 SettingsAction::None
             }
+            (Kind::CheckShortcuts, _) => SettingsAction::CheckShortcuts,
+            (Kind::RestoreCopy(id), _) => SettingsAction::RestoreCopy(id),
+            (Kind::LocateTarget(id), _) => SettingsAction::LocateTarget(id),
             (Kind::OpenDataFolder, _) => SettingsAction::OpenDataFolder,
             (Kind::AddGroup, _) if !self.adding_group() => {
                 self.editing = Some((GroupId::new(""), TextField::default()));
@@ -738,6 +776,11 @@ impl SettingsView {
             return SettingsAction::None;
         }
         if MODIFIER_KEYS.contains(&vk) || mods == 0 {
+            return SettingsAction::None;
+        }
+        if !(Hotkey { mods, vk }).is_global_safe() {
+            // Ctrl+C, Shift+A and the like would be taken away from every other app.
+            self.hotkey_error = Some("Too common · hold two of Ctrl, Alt, Shift, Win".into());
             return SettingsAction::None;
         }
         s.hotkey = Hotkey { mods, vk };
@@ -904,6 +947,36 @@ mod tests {
     }
 
     #[test]
+    fn data_check_buttons_dispatch_the_selected_items_and_reset_focus_on_rescan() {
+        let (mut v, mut s) = view();
+        assert_eq!(
+            click_row(&mut v, &mut s, "Shortcut health", Part::Main),
+            SettingsAction::CheckShortcuts
+        );
+        v.show_shortcut_check(
+            "2 issues found",
+            vec![
+                row("Editor", Some("Copy missing"), Kind::RestoreCopy(ItemId(7))),
+                row(
+                    "Notes",
+                    Some("Destination missing"),
+                    Kind::LocateTarget(ItemId(9)),
+                ),
+            ],
+        );
+        assert_eq!(
+            click_row(&mut v, &mut s, "Editor", Part::Main),
+            SettingsAction::RestoreCopy(ItemId(7))
+        );
+        assert_eq!(
+            click_row(&mut v, &mut s, "Notes", Part::Main),
+            SettingsAction::LocateTarget(ItemId(9))
+        );
+        v.show_shortcut_check("Checking...", Vec::new());
+        assert_eq!(v.focused_label(), "Shortcut health");
+    }
+
+    #[test]
     fn toggles_and_steppers_change_settings_within_bounds() {
         let (mut v, mut s) = view();
         assert_eq!(
@@ -939,6 +1012,12 @@ mod tests {
             "no modifier: ignored"
         );
         assert!(v.capturing());
+        assert_eq!(
+            v.capture_key(0x43, MOD_CONTROL, &mut s),
+            SettingsAction::None,
+            "Ctrl+C must stay with the other apps"
+        );
+        assert!(v.capturing() && v.hotkey_error.is_some());
         assert_eq!(
             v.capture_key(0x4F, MOD_CONTROL | MOD_SHIFT, &mut s),
             SettingsAction::HotkeyChanged
@@ -1086,6 +1165,7 @@ mod tests {
             },
             added_seq: id,
             origin: None,
+            path_is_dir: None,
             missing: false,
         };
         c.items = vec![

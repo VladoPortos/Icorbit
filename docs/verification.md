@@ -123,7 +123,24 @@ and `cargo fmt --check` are clean.
 - Idle node keeps a darker halo and edge (halo fades with √opacity) so 50 % stays visible on bright
   wallpaper. Page indicator: a current-page pill, larger dots and "1 / 2".
 - Not done (larger work): a dedicated corner/edge quarter-arc layout, two-line grid labels,
-  screen-reader (UI Automation) support, multi-select.
+  screen-reader support for Settings and custom menus, multi-select.
+
+## Storage, shortcut repair and accessibility checks (2026-11-17)
+
+- Storage regressions exercise a locked primary file, incomplete exports, failed import staging,
+  replacement failure, and an import with background saves pending. They check the on-disk
+  collection and the bytes in the managed files.
+- In a disposable release profile, Settings → Data → Check shortcuts identified a deleted
+  managed Internet shortcut. Restore copy recreated it byte-for-byte from its original.
+- Two simultaneous profiles each received their own added file. Opening Settings from a second
+  process brought up Settings in the requested profile, including with an alternate path spelling.
+- The interactive release test used Windows UI Automation to invoke Orbit, type a query,
+  receive selected-result events, and launch the second match with Enter. Run it with
+  `cargo test --release --locked --test accessibility -- --ignored` on an interactive desktop.
+  Spoken Narrator output has not been evaluated manually.
+- Five opens of the same small collection at 100% display scaling took 29.16 ms on the first
+  open and 14.05–14.39 ms on subsequent opens, measured from the open request to the first
+  completed present. This measures the local release build on one display.
 
 ## Developer notes
 

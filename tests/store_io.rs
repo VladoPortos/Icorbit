@@ -586,3 +586,318 @@ fn removal_can_be_undone_with_files_usage_and_position() {
     assert_eq!(s.item(ids[0]).unwrap().usage.count, 7, "usage kept");
     assert!(lnk_a.exists(), "the user's original was never touched");
 }
+
+#[test]
+fn one_invalid_value_does_not_cost_the_collection() {
+    let cfg = tempfile::tempdir().unwrap();
+    let files = tempfile::tempdir().unwrap();
+    let mut s = Store::open(cfg.path());
+    s.add_batch(vec![
+        path_item("a", &touch(files.path(), "a")),
+        path_item("b", &touch(files.path(), "b")),
+    ]);
+    s.collection.settings.frequent_limit = 7;
+    s.save().unwrap();
+    let main = cfg.path().join("orbit.json");
+    let mut v: serde_json::Value = serde_json::from_slice(&fs::read(&main).unwrap()).unwrap();
+    // Out of range for the field's type, an unknown enum value, and one broken item.
+    v["settings"]["idle_opacity"] = 300.into();
+    v["settings"]["fan_direction"] = "Sideways".into();
+    v["items"][1]["id"] = "not a number".into();
+    let edited = serde_json::to_vec(&v).unwrap();
+    fs::write(&main, &edited).unwrap();
+
+    let s2 = Store::open(cfg.path());
+    assert_eq!(s2.collection.items.len(), 1, "the valid item survives");
+    assert_eq!(s2.collection.items[0].name, "a");
+    assert_eq!(
+        s2.collection.settings.frequent_limit, 7,
+        "valid settings kept"
+    );
+    assert_eq!(s2.collection.settings.idle_opacity, 50, "invalid one reset");
+    assert!(
+        s2.notice
+            .as_deref()
+            .is_some_and(|n| n.contains("3 invalid"))
+    );
+    // The file as the user left it is kept beside the repaired one.
+    let kept: Vec<_> = fs::read_dir(cfg.path())
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().contains("corrupt-"))
+        .collect();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(fs::read(kept[0].path()).unwrap(), edited);
+    s2.save().unwrap();
+    assert!(
+        Store::open(cfg.path()).notice.is_none(),
+        "clean after a save"
+    );
+}
+
+#[test]
+fn a_clean_load_keeps_a_session_backup() {
+    let cfg = tempfile::tempdir().unwrap();
+    let files = tempfile::tempdir().unwrap();
+    let mut s = Store::open(cfg.path());
+    s.add_batch(vec![path_item("a", &touch(files.path(), "a"))]);
+    s.save().unwrap();
+    let before = fs::read(cfg.path().join("orbit.json")).unwrap();
+    let mut s2 = Store::open(cfg.path());
+    assert!(s2.notice.is_none());
+    // Two saves later `.bak` no longer holds the state the session started with.
+    s2.collection.items.clear();
+    s2.save().unwrap();
+    s2.save().unwrap();
+    assert_eq!(
+        fs::read(cfg.path().join("orbit.json.session.bak")).unwrap(),
+        before
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn an_unreadable_config_is_never_overwritten() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let cfg = tempfile::tempdir().unwrap();
+    let files = tempfile::tempdir().unwrap();
+    let mut s = Store::open(cfg.path());
+    s.add_batch(vec![path_item("a", &touch(files.path(), "a"))]);
+    s.save().unwrap();
+    let main = cfg.path().join("orbit.json");
+    let before = fs::read(&main).unwrap();
+    // Another program holds the file without sharing it (as a scanner or sync tool may).
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&main)
+        .unwrap();
+    let mut s2 = Store::open(cfg.path());
+    assert!(s2.notice.is_some(), "the user is told");
+    s2.collection.items.clear();
+    assert!(s2.save().is_err(), "saving is refused");
+    assert!(s2.snapshot().is_err());
+    drop(lock);
+    assert_eq!(fs::read(&main).unwrap(), before, "the file is untouched");
+    assert_eq!(Store::open(cfg.path()).collection.items.len(), 1);
+}
+
+#[cfg(windows)]
+#[test]
+fn unreadable_primary_protects_managed_files_even_when_a_backup_loads() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let cfg = tempfile::tempdir().unwrap();
+    let files = tempfile::tempdir().unwrap();
+    let mut original = Store::open(cfg.path());
+    let exe = touch(files.path(), "app.exe");
+    let lnk = touch(files.path(), "A.lnk");
+    let icon = touch(files.path(), "A.png");
+    let id = original
+        .add_batch(vec![shortcut_item("A", &lnk, &exe)])
+        .added[0];
+    original.set_custom_icon(id, &icon).unwrap();
+    original.save().unwrap();
+    original.save().unwrap();
+    let export = files.path().join("backup.json");
+    original.export(&export).unwrap();
+    let another = original
+        .add_batch(vec![shortcut_item(
+            "B",
+            &touch(files.path(), "B.lnk"),
+            &touch(files.path(), "b.exe"),
+        )])
+        .added[0];
+    let removed = original.remove_undoable(another).unwrap();
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(cfg.path().join("orbit.json"))
+        .unwrap();
+    let mut fallback = Store::open(cfg.path());
+    assert!(fallback.item(id).is_some());
+    drop(lock); // The initial read failure still protects this session.
+    let before = fallback.collection.clone();
+    let conflicting = cfg.path().join("links/2.lnk");
+    fs::write(&conflicting, b"owned by the unreadable collection").unwrap();
+    let new_drop = shortcut_item("C", &lnk, &touch(files.path(), "c.exe"));
+    assert_eq!(fallback.add_batch(vec![new_drop]).failed.len(), 1);
+    assert!(fallback.remove_undoable(id).is_none());
+    assert!(fallback.remove(id).is_none());
+    assert!(fallback.restore(removed).is_err());
+    assert!(fallback.relink(id, &exe).is_err());
+    assert!(
+        fallback
+            .set_custom_icon(id, &touch(files.path(), "B.png"))
+            .is_err()
+    );
+    fallback.clear_custom_icon(id);
+    assert!(fallback.import(&export).is_err());
+    assert_eq!(fallback.collection, before);
+    assert_eq!(
+        fs::read(conflicting).unwrap(),
+        b"owned by the unreadable collection"
+    );
+    assert_eq!(fs::read(cfg.path().join("links/1.lnk")).unwrap(), b"x");
+    assert_eq!(fs::read(cfg.path().join("icons/1.png")).unwrap(), b"x");
+}
+
+#[cfg(windows)]
+#[test]
+fn failed_import_leaves_config_and_colliding_assets_usable() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let cfg = tempfile::tempdir().unwrap();
+    let files = tempfile::tempdir().unwrap();
+    let mut store = Store::open(cfg.path());
+    let lnk = touch(files.path(), "A.lnk");
+    let id = store
+        .add_batch(vec![shortcut_item(
+            "A",
+            &lnk,
+            &touch(files.path(), "app.exe"),
+        )])
+        .added[0];
+    store
+        .set_custom_icon(id, &touch(files.path(), "A.png"))
+        .unwrap();
+    store.save().unwrap();
+    let before = store.collection.clone();
+    let main = cfg.path().join("orbit.json");
+    let old_config = fs::read(&main).unwrap();
+    let backup = files.path().join("backup.json");
+    store.export(&backup).unwrap();
+    let mut data: serde_json::Value = serde_json::from_slice(&fs::read(&backup).unwrap()).unwrap();
+    data["collection"]["items"][0]["name"] = "New".into();
+    data["files"]["links/1.lnk"] = "TkVX".into(); // NEW
+    data["files"].as_object_mut().unwrap().remove("icons/1.png");
+    fs::write(&backup, serde_json::to_vec(&data).unwrap()).unwrap();
+    assert!(
+        store
+            .import(&backup)
+            .unwrap_err()
+            .to_string()
+            .contains("icons")
+    );
+    data["files"]["icons/1.png"] = "TkVX".into();
+    fs::write(&backup, serde_json::to_vec(&data).unwrap()).unwrap();
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&main)
+        .unwrap();
+    assert!(
+        store.import(&backup).is_err(),
+        "final config replacement is locked"
+    );
+    drop(lock);
+    assert_eq!(store.collection, before);
+    assert_eq!(fs::read(&main).unwrap(), old_config);
+    for (folder, asset) in [("links", "1.lnk"), ("icons", "1.png")] {
+        assert_eq!(fs::read_dir(cfg.path().join(folder)).unwrap().count(), 1);
+        assert_eq!(fs::read(cfg.path().join(folder).join(asset)).unwrap(), b"x");
+    }
+    store.import(&backup).unwrap();
+    assert_eq!(
+        fs::read(cfg.path().join("orbit.json.pre-import")).unwrap(),
+        old_config
+    );
+    assert_eq!(Store::open(cfg.path()).collection, store.collection);
+    let it = store.item(id).unwrap();
+    let Target::Shortcut { managed_path, .. } = &it.target else {
+        unreachable!()
+    };
+    assert_eq!(fs::read(store.abs(managed_path)).unwrap(), b"NEW");
+    assert_eq!(
+        fs::read(store.abs(it.custom_icon.as_ref().unwrap())).unwrap(),
+        b"NEW"
+    );
+    assert_eq!(fs::read(cfg.path().join("links/1.lnk")).unwrap(), b"x");
+    assert_eq!(fs::read(cfg.path().join("icons/1.png")).unwrap(), b"x");
+    fs::write(&main, b"{").unwrap();
+    assert_eq!(Store::open(cfg.path()).collection, before);
+}
+
+#[cfg(windows)]
+#[test]
+fn failed_export_preserves_the_previous_backup() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let cfg = tempfile::tempdir().unwrap();
+    let files = tempfile::tempdir().unwrap();
+    let mut store = Store::open(cfg.path());
+    let lnk = touch(files.path(), "A.lnk");
+    store.add_batch(vec![shortcut_item(
+        "A",
+        &lnk,
+        &touch(files.path(), "app.exe"),
+    )]);
+    let backup = files.path().join("backup.json");
+    store.export(&backup).unwrap();
+    let before = fs::read(&backup).unwrap();
+    store.collection.items[0].name = "changed".into();
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(&backup)
+        .unwrap();
+    assert!(store.export(&backup).is_err(), "replacement is denied");
+    drop(lock);
+    assert_eq!(fs::read(&backup).unwrap(), before);
+    fs::remove_file(cfg.path().join("links/1.lnk")).unwrap();
+    assert!(
+        store
+            .export(&backup)
+            .unwrap_err()
+            .to_string()
+            .contains("1.lnk")
+    );
+    assert_eq!(fs::read(&backup).unwrap(), before);
+}
+
+#[test]
+fn failure_staging_a_later_asset_discards_earlier_staged_files() {
+    let cfg = tempfile::tempdir().unwrap();
+    let source = tempfile::tempdir().unwrap();
+    let files = tempfile::tempdir().unwrap();
+    let mut incoming = Store::open(source.path());
+    let id = incoming
+        .add_batch(vec![shortcut_item(
+            "App",
+            &touch(files.path(), "App.lnk"),
+            &touch(files.path(), "app.exe"),
+        )])
+        .added[0];
+    incoming
+        .set_custom_icon(id, &touch(files.path(), "A.png"))
+        .unwrap();
+    let backup = files.path().join("backup.json");
+    incoming.export(&backup).unwrap();
+    let mut store = Store::open(cfg.path());
+    store.add_batch(vec![path_item("Original", &touch(files.path(), "old.exe"))]);
+    store.save().unwrap();
+    let before = store.collection.clone();
+    // The icon stages first. The links directory cannot be created.
+    fs::write(cfg.path().join("links"), b"existing file").unwrap();
+    assert!(store.import(&backup).is_err());
+    assert_eq!(fs::read_dir(cfg.path().join("icons")).unwrap().count(), 0);
+    assert_eq!(
+        fs::read(cfg.path().join("links")).unwrap(),
+        b"existing file"
+    );
+    assert_eq!(store.collection, before);
+    assert_eq!(Store::open(cfg.path()).collection, before);
+}
+
+#[test]
+fn undo_drops_a_group_that_was_deleted_meanwhile() {
+    let cfg = tempfile::tempdir().unwrap();
+    let files = tempfile::tempdir().unwrap();
+    let mut s = Store::open(cfg.path());
+    let id = s
+        .add_batch(vec![path_item("a", &touch(files.path(), "a"))])
+        .added[0];
+    let g = s.create_group("Tools").unwrap();
+    s.set_group(id, Some(g.clone()));
+    let removed = s.remove_undoable(id).unwrap();
+    assert!(s.delete_group(&g));
+    s.restore(removed).unwrap();
+    assert_eq!(s.item(id).unwrap().group, None);
+}

@@ -56,7 +56,7 @@ pub fn classify(m: &TargetMeta) -> Option<GroupId> {
             .any(|s| url.starts_with(s))
             .then(|| GroupId::new(GroupId::GAMES));
     }
-    if m.is_dir {
+    if m.is_dir == Some(true) {
         return group(GroupId::FILES);
     }
     let path = m.path.as_ref()?;
@@ -146,7 +146,7 @@ mod tests {
             g("apps")
         );
         let dir = TargetMeta {
-            is_dir: true,
+            is_dir: Some(true),
             path: Some(PathBuf::from(r"C:\Users\v\Documents")),
             ..TargetMeta::default()
         };

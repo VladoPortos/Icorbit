@@ -85,6 +85,9 @@ pub struct Item {
     /// the desktop. `None` for items added before this was recorded.
     #[serde(default)]
     pub origin: Option<PathBuf>,
+    /// Type of the original file-system target, if known when the shortcut was added.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_is_dir: Option<bool>,
     #[serde(skip)]
     pub missing: bool,
 }
@@ -94,7 +97,8 @@ pub struct Item {
 pub struct TargetMeta {
     pub path: Option<PathBuf>,
     pub ext: Option<String>,
-    pub is_dir: bool,
+    /// None when the target type could not be determined (for example, an offline drive).
+    pub is_dir: Option<bool>,
     pub url: Option<String>,
     pub company: Option<String>,
     pub product: Option<String>,
@@ -109,7 +113,7 @@ impl TargetMeta {
         let resolved = resolved.filter(|p| !p.as_os_str().is_empty());
         let mut m = resolved.map_or_else(TargetMeta::default, |p| TargetMeta {
             ext: p.extension().map(|e| e.to_string_lossy().to_lowercase()),
-            is_dir: p.is_dir(),
+            is_dir: p.metadata().ok().map(|m| m.is_dir()),
             path: Some(p.to_path_buf()),
             ..TargetMeta::default()
         });

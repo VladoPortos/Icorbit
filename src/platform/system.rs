@@ -6,12 +6,14 @@ use windows::Win32::Foundation::{
     ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, HANDLE, HGLOBAL, HWND, LPARAM, POINT, RECT,
 };
 use windows::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO,
-    MONITORINFOEXW, MonitorFromPoint,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, COLORONCOLOR, CreateCompatibleBitmap, CreateCompatibleDC,
+    DIB_RGB_COLORS, DeleteDC, DeleteObject, EnumDisplayMonitors, GetDC, GetDIBits, GetMonitorInfoW,
+    HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MONITORINFOEXW, MonitorFromPoint,
+    ReleaseDC, SRCCOPY, SelectObject, SetStretchBltMode, StretchBlt,
 };
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
 use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
-use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_SZ,
     RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegGetValueW, RegSetValueExW,
@@ -384,6 +386,71 @@ pub fn file_dialog(
     }
 }
 
+/// A picture of the screen rectangle `(x, y, w, h)` (pixels), shrunk to 1/`shrink` of its size:
+/// width, height and opaque premultiplied BGRA rows, top-down. Used only for a blurred
+/// backdrop, so point sampling is fine and keeps it fast.
+pub fn capture_screen(x: i32, y: i32, w: i32, h: i32, shrink: i32) -> Option<(u32, u32, Vec<u8>)> {
+    let (sw, sh) = (w / shrink.max(1), h / shrink.max(1));
+    if sw <= 0 || sh <= 0 {
+        return None;
+    }
+    // SAFETY: GDI objects created here are selected out and deleted again; the pixel buffer
+    // is sized for the rows requested.
+    unsafe {
+        let screen = GetDC(None);
+        if screen.is_invalid() {
+            return None;
+        }
+        let mem = CreateCompatibleDC(Some(screen));
+        let bmp = CreateCompatibleBitmap(screen, sw, sh);
+        let old = SelectObject(mem, bmp.into());
+        SetStretchBltMode(mem, COLORONCOLOR);
+        let copied = StretchBlt(mem, 0, 0, sw, sh, Some(screen), x, y, w, h, SRCCOPY).as_bool();
+        SelectObject(mem, old);
+        let mut bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: sw,
+                biHeight: -sh,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut buf = vec![0u8; (sw * sh * 4) as usize];
+        let lines = GetDIBits(
+            mem,
+            bmp,
+            0,
+            sh as u32,
+            Some(buf.as_mut_ptr().cast()),
+            &mut bmi,
+            DIB_RGB_COLORS,
+        );
+        let _ = DeleteObject(bmp.into());
+        let _ = DeleteDC(mem);
+        ReleaseDC(None, screen);
+        if !copied || lines == 0 {
+            return None;
+        }
+        // The screen has no alpha; GDI leaves that byte at 0.
+        buf.chunks_exact_mut(4).for_each(|p| p[3] = 255);
+        Some((sw as u32, sh as u32, buf))
+    }
+}
+
+/// Full path of Explorer, so a program named `explorer.exe` in the working directory or on
+/// the search path can never be started in its place.
+pub fn explorer_path() -> PathBuf {
+    std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+        .join("explorer.exe")
+}
+
 pub fn clipboard_text() -> Option<String> {
     // SAFETY: standard clipboard read; lock/unlock and close are balanced.
     unsafe {
@@ -395,8 +462,10 @@ pub fn clipboard_text() -> Option<String> {
             if p.is_null() {
                 return None;
             }
+            // The owner need not NUL-terminate: never read past the allocation.
+            let max = (GlobalSize(g) / 2).min(4096);
             let mut len = 0;
-            while *p.add(len) != 0 && len < 4096 {
+            while len < max && *p.add(len) != 0 {
                 len += 1;
             }
             let s = String::from_utf16_lossy(std::slice::from_raw_parts(p, len));

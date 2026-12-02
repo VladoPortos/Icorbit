@@ -8,7 +8,7 @@ use crate::platform::inbox::Inbox;
 use windows::Win32::Foundation::{HWND, POINTL};
 use windows::Win32::System::Com::{DVASPECT_CONTENT, FORMATETC, IDataObject, TYMED_HGLOBAL};
 use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
-use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::System::Ole::{
     DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_NONE, IDropTarget, IDropTarget_Impl,
     ReleaseStgMedium,
@@ -111,15 +111,17 @@ fn read_url(data: &IDataObject) -> Option<String> {
         let s = if p.is_null() {
             None
         } else {
+            // The source need not NUL-terminate: never read past the allocation.
+            let max = (GlobalSize(g) / 2).min(8192);
             let mut len = 0;
-            while *p.add(len) != 0 && len < 8192 {
+            while len < max && *p.add(len) != 0 {
                 len += 1;
             }
             Some(String::from_utf16_lossy(std::slice::from_raw_parts(p, len)))
         };
         let _ = GlobalUnlock(g);
         ReleaseStgMedium(&mut medium);
-        s.map(|s| s.trim().to_string()).filter(|s| s.contains(':'))
+        s.and_then(|s| crate::platform::shortcut::safe_url(&s))
     }
 }
 

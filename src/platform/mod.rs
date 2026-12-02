@@ -1,9 +1,11 @@
+pub mod accessibility;
 pub mod desktop;
 pub mod dragdrop;
 pub mod gfx;
 pub mod icons;
 pub mod inbox;
 pub mod launch;
+pub mod saver;
 pub mod shortcut;
 pub mod system;
 pub mod tray;

@@ -253,6 +253,7 @@ pub fn run(args: &PreviewArgs) -> anyhow::Result<()> {
                     },
                     added_seq: id.0,
                     origin: None,
+                    path_is_dir: None,
                     missing: false,
                 });
             }
@@ -396,6 +397,29 @@ pub fn run(args: &PreviewArgs) -> anyhow::Result<()> {
             }
             scene.tick(t + 1000.0);
         }
+        Some("opening") => {
+            // Part-way through unfolding: tiles in flight, the orbit line being traced.
+            scene.close(t);
+            scene.tick(t + 600.0);
+            scene.open(&coll, t + 850.0, false);
+        }
+        Some("pulse") => {
+            // The resting node while it still counts as active.
+            scene.close(t);
+            scene.tick(t + 600.0);
+            scene.set_idle_ms(60_000.0);
+            scene.activity(t + 700.0);
+        }
+        Some(v) if v.starts_with("hover=") => {
+            // Pointer over the n-th tile (by rank), to check the tilted caption.
+            let n: usize = v["hover=".len()..].parse().unwrap_or(0);
+            if let Some(&id) = scene.visible_ids().get(n)
+                && let Some(c) = scene.tile_center(id, t)
+            {
+                scene.on_mouse_move(c, t);
+            }
+            scene.tick(t + 1000.0);
+        }
         _ => {
             if let Some(&first) = scene.visible_ids().first()
                 && let Some(c) = scene.tile_center(first, t)
@@ -405,7 +429,7 @@ pub fn run(args: &PreviewArgs) -> anyhow::Result<()> {
             scene.tick(t + 1000.0);
         }
     }
-    let frame = scene.frame(t + 1000.0);
+    let mut frame = scene.frame(t + 1000.0);
     let bg = args
         .bg
         .clone()
@@ -419,23 +443,49 @@ pub fn run(args: &PreviewArgs) -> anyhow::Result<()> {
         });
     // Drawing happens in DIPs at 96·k DPI.
     let (vw, vh) = (w as f32 / k, h as f32 / k);
+    // The wallpaper, cover-fit.
+    let fitted = bg.as_ref().map(|b| {
+        // SAFETY: size query of a bitmap we loaded.
+        let sz = unsafe { b.GetSize() };
+        let fit = (vw / sz.width).max(vh / sz.height);
+        let (dw, dh) = (sz.width * fit, sz.height * fit);
+        let dst = D2D_RECT_F {
+            left: (vw - dw) / 2.0,
+            top: (vh - dh) / 2.0,
+            right: (vw + dw) / 2.0,
+            bottom: (vh + dh) / 2.0,
+        };
+        (b, dst)
+    });
+    // The glass surfaces show the same picture blurred, as the screen capture does in the app.
+    frame.glass = 0.0;
+    if let Some((b, dst)) = &fitted {
+        let r = gfx.backdrop_from(vw, vh, 4.0, 22.0, |dc| {
+            // SAFETY: drawing a bitmap created on this device.
+            unsafe {
+                dc.DrawBitmap(
+                    *b,
+                    Some(dst),
+                    1.0,
+                    D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+                    None,
+                    None,
+                )
+            };
+        });
+        match r {
+            Ok(()) => frame.glass = 1.0,
+            Err(e) => log::warn!("preview backdrop: {e:#}"),
+        }
+    }
     gfx.render_to_png(w, h, 96.0 * k, &args.out, |g| {
         let p = Painter::new(g, PointF::default());
-        match &bg {
-            // SAFETY: drawing a bitmap created on this device context; cover-fit.
-            Some(b) => unsafe {
-                let sz = b.GetSize();
-                let fit = (vw / sz.width).max(vh / sz.height);
-                let (dw, dh) = (sz.width * fit, sz.height * fit);
-                let dst = D2D_RECT_F {
-                    left: (vw - dw) / 2.0,
-                    top: (vh - dh) / 2.0,
-                    right: (vw + dw) / 2.0,
-                    bottom: (vh + dh) / 2.0,
-                };
+        match &fitted {
+            // SAFETY: drawing a bitmap created on this device context.
+            Some((b, dst)) => unsafe {
                 g.dc.DrawBitmap(
-                    b,
-                    Some(&dst),
+                    *b,
+                    Some(dst),
                     1.0,
                     D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
                     None,

@@ -185,6 +185,8 @@ pub fn execute(plan: &Plan, d: &Desktops) -> anyhow::Result<PathBuf> {
             }
             Plan::Link { target, .. } => create_link(target, dest)?,
             Plan::Url { url, .. } => {
+                // A line break in the link would add keys of its own to the file.
+                let url: String = url.chars().filter(|c| !c.is_control()).collect();
                 fs::write(dest, format!("[InternetShortcut]\r\nURL={url}\r\n"))
                     .with_context(|| format!("write {}", dest.display()))?;
             }
@@ -246,6 +248,7 @@ mod tests {
             usage: Usage::default(),
             added_seq: 1,
             origin,
+            path_is_dir: None,
             missing: false,
         }
     }

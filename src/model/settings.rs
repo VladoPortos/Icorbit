@@ -60,6 +60,16 @@ impl Hotkey {
         (mods != 0).then_some(Hotkey { mods, vk: vk? })
     }
 
+    /// False for combinations every other app relies on (Ctrl+C, Shift+A, Alt+F4): a global
+    /// shortcut needs two modifiers, the Win key, or one modifier with a function key.
+    pub fn is_global_safe(&self) -> bool {
+        let function_key = (0x70..=0x87).contains(&self.vk);
+        let alt_f4 = self.mods == MOD_ALT && self.vk == 0x73;
+        self.mods.count_ones() >= 2
+            || self.mods & MOD_WIN != 0
+            || (self.mods != 0 && function_key && !alt_f4)
+    }
+
     fn key_code(name: &str) -> Option<u32> {
         let upper = name.to_ascii_uppercase();
         let mut chars = upper.chars();
@@ -235,6 +245,23 @@ mod tests {
         assert_eq!(s.hotkey.to_string(), "Ctrl+Alt+Space");
         assert!(s.yield_fullscreen);
         assert!(!s.hide_desktop_icons && !s.autostart && !s.freeze && !s.activation_area);
+    }
+
+    #[test]
+    fn global_shortcuts_leave_everyday_keys_alone() {
+        let safe = |s: &str| Hotkey::parse(s).unwrap().is_global_safe();
+        for ok in [
+            "Ctrl+Alt+Space",
+            "Ctrl+Shift+O",
+            "Win+O",
+            "Ctrl+F12",
+            "Alt+F1",
+        ] {
+            assert!(safe(ok), "{ok}");
+        }
+        for bad in ["Ctrl+C", "Shift+A", "Alt+Space", "Alt+F4", "Ctrl+Enter"] {
+            assert!(!safe(bad), "{bad}");
+        }
     }
 
     #[test]

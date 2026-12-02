@@ -212,9 +212,18 @@ fn draw_control(p: &Painter, view: &SettingsView, s: &Settings, i: usize, hovere
                 button(p, b, "Delete", hot(Part::Plus), false);
             }
         }
-        Kind::OpenDataFolder => {
+        Kind::OpenDataFolder
+        | Kind::CheckShortcuts
+        | Kind::RestoreCopy(_)
+        | Kind::LocateTarget(_) => {
+            let label = match kind {
+                Kind::CheckShortcuts => "Check shortcuts",
+                Kind::RestoreCopy(_) => "Restore copy",
+                Kind::LocateTarget(_) => "Locate\u{2026}",
+                _ => "Open folder",
+            };
             if let Some(c) = view.part_rect(i, Part::Main) {
-                button(p, c, "Open folder", hot(Part::Main), false);
+                button(p, c, label, hot(Part::Main), false);
             }
         }
         Kind::AddGroup if !view.adding_group() => {
@@ -541,7 +550,7 @@ pub fn draw_settings(g: &Gfx, view: &SettingsView, s: &Settings, size: (f32, f32
     );
     // Title band last so scrolled rows slide under it.
     p.fill_rrect(&RectF::new(0.0, 0.0, size.0, TITLE_H - 8.0), 0.0, BG);
-    draw_node(&p, PointF::new(46.0, 36.0), 0.62, 1.0, 0.0, 0.0);
+    draw_node(&p, PointF::new(46.0, 36.0), 0.62, 1.0, 0.0, 0.0, None);
     p.text(
         "Orbit",
         &RectF::new(72.0, 14.0, 300.0, 26.0),

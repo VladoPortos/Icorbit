@@ -3,11 +3,12 @@
 
 use std::cell::RefCell;
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 
 use anyhow::Context;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -28,10 +29,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage,
     QS_ALLINPUT, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER,
     SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
-    WINDOWPOS, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY,
-    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_QUIT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SIZE,
-    WM_SYSKEYDOWN, WM_TIMER, WM_WINDOWPOSCHANGING,
+    WINDOWPOS, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_CONTEXTMENU,
+    WM_COPYDATA, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_HOTKEY, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_QUIT, WM_RBUTTONUP,
+    WM_SETTINGCHANGE, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WM_WINDOWPOSCHANGING,
 };
 
 use crate::actions;
@@ -39,18 +40,21 @@ use crate::anim::Motion;
 use crate::layout::placement::{MonitorInfo, NodePlacement, resolve};
 use crate::layout::{PointF, RectF};
 use crate::model::classify;
+use crate::model::health::{self, Finding, Problem};
 use crate::model::item::NewItem;
 use crate::model::item::{IconSource, ItemId, Target};
 use crate::model::ranking;
 use crate::model::settings::MotionPref;
 use crate::model::store::{AddReport, Store};
+use crate::platform::accessibility::{Accessibility, Request as AccessibilityRequest};
 use crate::platform::desktop::{self, Desktops};
 use crate::platform::dragdrop::{DragEvent, DropTarget};
 use crate::platform::gfx::Gfx;
 use crate::platform::icons::{IconCache, WorkerResult};
 use crate::platform::inbox::Inbox;
+use crate::platform::saver::Saver;
 use crate::platform::tray::{self, MenuItem, Tray};
-use crate::platform::window::{HostWindow, is_device_loss};
+use crate::platform::window::{HostWindow, is_gfx_loss};
 use crate::platform::{launch, shortcut, system};
 use crate::ui::draw;
 use crate::ui::scene::{
@@ -68,6 +72,34 @@ pub const WM_APP_DRAG: u32 = WM_APP + 3;
 pub const WM_APP_TRAY: u32 = WM_APP + 4;
 pub const WM_APP_SETTINGS: u32 = WM_APP + 5;
 pub const WM_APP_APPBAR: u32 = WM_APP + 6;
+/// `WM_COPYDATA` tag of paths forwarded by `orbit --add` to the running instance.
+pub const COPYDATA_ADD: usize = 0x4F52_4231;
+/// Largest `--add` payload accepted (bytes).
+const COPYDATA_MAX: usize = 1 << 20;
+
+/// Paths for the running instance as NUL-separated UTF-16 (little endian).
+pub fn encode_add_paths(paths: &[PathBuf]) -> Vec<u8> {
+    use std::os::windows::ffi::OsStrExt;
+    paths
+        .iter()
+        .flat_map(|p| p.as_os_str().encode_wide().chain(std::iter::once(0)))
+        .flat_map(u16::to_le_bytes)
+        .collect()
+}
+
+/// Inverse of `encode_add_paths`; empty entries are skipped.
+pub fn decode_add_paths(bytes: &[u8]) -> Vec<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    let units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|b| u16::from_le_bytes([b[0], b[1]]))
+        .collect();
+    units
+        .split(|&u| u == 0)
+        .filter(|s| !s.is_empty())
+        .map(|s| PathBuf::from(std::ffi::OsString::from_wide(s)))
+        .collect()
+}
 const TIMER_REVEAL: usize = 2;
 /// How often the resting launcher checks for drags / a nearby pointer (cheap queries).
 const REVEAL_POLL_MS: u32 = 250;
@@ -79,10 +111,25 @@ const AUTOSTART_NAME: &str = "Orbit";
 struct SettingsWin {
     win: HostWindow,
     view: SettingsView,
+    scan: Option<Inbox<Vec<Finding>>>,
     dpi: u32,
 }
 
+impl SettingsWin {
+    fn shortcut_report(&mut self, summary: &str, rows: Vec<settings_view::Row>) {
+        self.view.show_shortcut_check(summary, rows);
+        self.view
+            .clamp_scroll(self.win.size().1 as f32 * 96.0 / self.dpi as f32);
+    }
+}
+
 const DRAG_THRESHOLD_DIP: f32 = 4.0;
+/// The backdrop picture is taken at 1/N of the screen resolution (it is only shown blurred).
+const BACKDROP_SHRINK: i32 = 4;
+/// Blur radius (standard deviation) of the backdrop, in DIPs on screen.
+const BACKDROP_BLUR_DIP: f32 = 22.0;
+/// How far from the node (DIP, each way) the backdrop picture reaches.
+const BACKDROP_REACH_DIP: f32 = 800.0;
 
 struct Drag {
     start: POINT,
@@ -94,6 +141,7 @@ pub struct App {
     store: Store,
     gfx: Gfx,
     win: HostWindow,
+    accessibility: Accessibility,
     worker: IconCache,
     scene: Scene,
     mons: Vec<MonitorInfo>,
@@ -102,7 +150,20 @@ pub struct App {
     clock: Instant,
     drag: Option<Drag>,
     requested: HashSet<ItemId>,
+    /// Pixel size the icons in `requested` were asked for.
+    requested_px: u32,
+    /// Icons that could not be loaded; asked for again the next time the launcher opens.
+    icon_failed: HashSet<ItemId>,
     checked: HashSet<ItemId>,
+    /// Launches handed to a worker thread and not answered yet.
+    launching: HashSet<ItemId>,
+    launch_inbox: Inbox<(ItemId, Result<(), launch::LaunchError>)>,
+    saver: Saver,
+    save_errors: Inbox<String>,
+    /// The previous frame was part of an animation: one more is drawn so its end state shows.
+    was_animating: bool,
+    /// A target-existence result arrived; labels are refreshed once per batch.
+    labels_stale: bool,
     dirty: bool,
     tracking: bool,
     last_phase: Phase,
@@ -134,6 +195,7 @@ pub struct App {
 #[derive(Default)]
 struct FramePerf {
     enabled: bool,
+    opening: Option<Instant>,
     last: Option<f64>,
     frames: u32,
     sum: f64,
@@ -228,15 +290,10 @@ pub fn prepare_drop(paths: &[PathBuf], urls: &[String]) -> DropBatch {
     batch
 }
 
-/// Adds a prepared drop to the store (duplicates reported) and saves.
+/// Adds a prepared drop to the store (duplicates reported). The caller saves.
 pub fn commit_drop(store: &mut Store, batch: DropBatch) -> AddReport {
     let mut report = store.add_batch(batch.items);
     report.failed.extend(batch.failed);
-    if !report.added.is_empty()
-        && let Err(e) = store.save()
-    {
-        log::error!("saving after add: {e:#}");
-    }
     report
 }
 
@@ -289,18 +346,32 @@ fn map_key(vk: u32, mods: Mods) -> Option<Key> {
     })
 }
 
+fn icon_worker(hwnd_bits: isize) -> (IconCache, Inbox<WorkerResult>) {
+    let inbox = Inbox::default();
+    let producer = inbox.clone();
+    let worker = IconCache::spawn(cache_dir(), move |r| {
+        producer.push_and_wake(r, hwnd_bits, WM_APP_WORKER)
+    });
+    (worker, inbox)
+}
+
 impl App {
-    pub fn new() -> anyhow::Result<Rc<RefCell<App>>> {
-        let store = Store::open(&config_dir());
+    pub fn new(
+        dir: &Path,
+        host_class: &windows::core::HSTRING,
+    ) -> anyhow::Result<Rc<RefCell<App>>> {
+        let store = Store::open(dir);
         let gfx = Gfx::new().context("graphics")?;
         // The window needs a stable pointer to the RefCell before it exists; create it with a
         // null parameter and attach the pointer right after.
-        let win = HostWindow::create(&gfx, Some(wndproc), std::ptr::null())?;
+        let win = HostWindow::create(&gfx, host_class, Some(wndproc), std::ptr::null())?;
+        let accessibility = Accessibility::new(win.hwnd, WM_APP_WORKER);
         let hwnd_bits = win.hwnd.0 as isize;
-        let worker_inbox: Inbox<WorkerResult> = Inbox::default();
-        let producer = worker_inbox.clone();
-        let worker = IconCache::spawn(cache_dir(), move |r| {
-            producer.push_and_wake(r, hwnd_bits, WM_APP_WORKER)
+        let (worker, worker_inbox) = icon_worker(hwnd_bits);
+        let save_errors: Inbox<String> = Inbox::default();
+        let failed = save_errors.clone();
+        let saver = Saver::spawn(store.dir.clone(), move |e| {
+            failed.push_and_wake(e, hwnd_bits, WM_APP_WORKER)
         });
         let mons = system::monitors();
         let (mon, node_px) = resolve(store.collection.settings.placement.as_ref(), &mons);
@@ -314,6 +385,7 @@ impl App {
             store,
             gfx,
             win,
+            accessibility,
             worker,
             scene: Scene::new(env),
             mons,
@@ -322,7 +394,15 @@ impl App {
             clock: Instant::now(),
             drag: None,
             requested: HashSet::new(),
+            requested_px: 0,
+            icon_failed: HashSet::new(),
             checked: HashSet::new(),
+            launching: HashSet::new(),
+            launch_inbox: Inbox::default(),
+            saver,
+            save_errors,
+            was_animating: false,
+            labels_stale: false,
             dirty: true,
             tracking: false,
             last_phase: Phase::Resting,
@@ -371,6 +451,12 @@ impl App {
                 a.apply_autostart();
             }
             a.apply_system_settings();
+            // How the collection was loaded matters more than anything shown so far.
+            if let Some(text) = a.store.notice.take() {
+                let now = a.now();
+                a.scene.show_toast(text, Vec::new(), now);
+                a.update_bounds();
+            }
         }
         Ok(app)
     }
@@ -456,28 +542,32 @@ impl App {
         // Raise before growing (so an opening fan is never drawn under other windows); the
         // window drops back to desktop level once the launcher is at rest again.
         self.update_z();
-        if r != self.win.rect {
+        // A lost device can't resize its swapchain; recover_device applies the bounds again.
+        if r != self.win.rect && !self.device_lost {
             if let Err(e) = self.win.set_bounds(&self.gfx, r, !self.fullscreen_hidden) {
-                log::error!("window bounds: {e:#}");
+                self.on_gfx_error("window bounds", e);
             }
             self.dirty = true;
         }
     }
 
     fn refresh_monitors(&mut self) {
-        self.mons = system::monitors();
-        let (mon, node) = resolve(
-            self.store.collection.settings.placement.as_ref(),
-            &self.mons,
-        );
+        let mons = system::monitors();
+        let (mon, node) = resolve(self.store.collection.settings.placement.as_ref(), &mons);
+        // Setting broadcasts arrive for all sorts of unrelated changes (theme, time zone,
+        // environment); an open fan only has to close when the screen layout really moved.
+        let moved = mons != self.mons || mon != self.mon || node.dist(self.node_px) > 0.5;
+        self.mons = mons;
         self.mon = mon;
         self.node_px = node;
-        if self.scene.is_open() {
+        if moved && self.scene.is_open() {
             let now = self.now();
             self.scene.close(now);
         }
         self.apply_env();
         self.update_bounds();
+        // A changed scale needs icons at another resolution.
+        self.request_icons();
     }
 
     // ---- frames --------------------------------------------------------------------------
@@ -488,10 +578,16 @@ impl App {
         let now = self.now();
         let animating = self.scene.tick(now);
         self.update_bounds();
+        let origin = self.dip_from_px(self.win.rect.left as f32, self.win.rect.top as f32);
+        let scale = self.scale();
+        self.accessibility
+            .update(&self.scene, origin, scale, self.dirty);
         let phase = self.scene.phase();
         if phase != self.last_phase {
             if phase == Phase::Resting {
                 self.update_bounds();
+                // The screen behind will have changed by the next time the launcher opens.
+                self.gfx.clear_backdrop();
             }
             self.last_phase = phase;
         }
@@ -508,37 +604,57 @@ impl App {
             self.render_settings();
         }
         self.update_reveal_timer();
-        if animating || self.dirty {
+        // The resting node's pulse is redrawn on the scene's own slow wake-ups.
+        if self.scene.breathing(now) {
+            self.dirty = true;
+        }
+        // An animation's last tick reports "done" without its end state having been drawn.
+        if animating || self.dirty || self.was_animating {
             self.dirty = false;
             let s = self.scale();
             let origin = self.dip_from_px(self.win.rect.left as f32, self.win.rect.top as f32);
             let mut f = self.scene.frame(now);
             f.origin = origin;
+            // Glass while the launcher is in use; its backdrop was captured when it opened.
+            f.glass = if self.scene.phase() == Phase::Resting {
+                0.0
+            } else {
+                1.0
+            };
             if let Err(e) = self
                 .win
                 .render(&self.gfx, 96.0 * s, |g| draw::draw_frame(g, &f))
             {
-                self.on_render_error(e);
+                self.on_gfx_error("render", e);
+            } else if let Some(started) = self.perf.opening.take() {
+                log::info!(
+                    "perf: open to first present {:.2} ms at scale {s}",
+                    started.elapsed().as_secs_f64() * 1000.0
+                );
             }
         }
+        self.was_animating = animating;
         if self.perf.enabled {
             self.perf.sample(self.now(), animating);
         }
         animating
     }
 
-    /// Device loss → rebuild graphics; anything else is logged (rate-limited) and skipped.
-    fn on_render_error(&mut self, e: anyhow::Error) {
+    /// A failed graphics call (`what`): device loss → rebuild graphics; anything else is logged
+    /// (rate-limited) and skipped.
+    fn on_gfx_error(&mut self, what: &str, e: anyhow::Error) {
         let code = e.downcast_ref::<windows::core::Error>().map(|w| w.code().0);
-        if code.is_some_and(is_device_loss) {
-            log::warn!("graphics device lost ({e:#}); recovering");
-            self.device_lost = true;
+        if is_gfx_loss(code, self.gfx.device_removed()) {
+            if !self.device_lost {
+                log::warn!("graphics device lost in {what} ({e:#}); recovering");
+                self.device_lost = true;
+            }
             if self.now() - self.last_recovery >= RECOVERY_INTERVAL_MS {
                 self.recover_device();
             }
         } else if self.now() - self.last_render_error_log >= RECOVERY_INTERVAL_MS {
             self.last_render_error_log = self.now();
-            log::error!("render failed: {e:#}");
+            log::error!("{what} failed: {e:#}");
         }
     }
 
@@ -560,6 +676,8 @@ impl App {
                 self.device_lost = false;
                 self.requested.clear();
                 self.apply_env();
+                // Bounds changes were skipped while the device was lost.
+                self.update_bounds();
                 self.dirty = true;
                 self.settings_dirty = true;
                 self.request_icons();
@@ -603,6 +721,11 @@ impl App {
     /// Asks the worker for icons (and existence checks) of `ids` not requested before.
     fn request_icons_for(&mut self, ids: Vec<ItemId>) {
         let px = self.icon_px();
+        if px != self.requested_px {
+            // Another monitor scale: everything loaded so far is the wrong resolution.
+            self.requested.clear();
+            self.requested_px = px;
+        }
         for id in ids {
             if self.requested.insert(id)
                 && let Some(src) = self.icon_source(id)
@@ -637,12 +760,15 @@ impl App {
                 // The usage leaderboard shows icons too.
                 self.settings_dirty |= self.settings.is_some();
             }
-            WorkerResult::IconFailed { id, error } => log::info!("no icon for {id:?}: {error}"),
+            WorkerResult::IconFailed { id, error } => {
+                log::info!("no icon for {id:?}: {error}");
+                self.icon_failed.insert(id);
+            }
             WorkerResult::Exists { id, exists } => {
                 if let Some(it) = self.store.item_mut(id) {
                     it.missing = !exists;
                 }
-                self.scene.refresh_from(&self.store.collection);
+                self.labels_stale = true;
             }
         }
         self.dirty = true;
@@ -658,8 +784,14 @@ impl App {
         if self.scene.is_open() {
             return;
         }
+        self.perf.opening = self.perf.enabled.then(Instant::now);
         self.checked.clear();
+        // A drive that was not mounted yet may be there now.
+        for id in self.icon_failed.drain() {
+            self.requested.remove(&id);
+        }
         self.apply_env();
+        self.capture_backdrop();
         self.scene.open(&self.store.collection, now, focus_search);
         self.update_bounds();
         // SAFETY: activating our own window so it receives keyboard input.
@@ -669,35 +801,131 @@ impl App {
         self.request_icons();
     }
 
+    /// Starts `id` on a worker thread: resolving the target and asking the shell to open it
+    /// can both wait on a slow or unreachable drive. The answer comes back through
+    /// `launch_inbox`.
+    fn launch(&mut self, id: ItemId) {
+        if self.launching.contains(&id) {
+            return;
+        }
+        let target = match actions::launch_target(&self.store, id) {
+            Ok(t) => t,
+            Err(e) => return self.on_launched(id, Err(e)),
+        };
+        let dir = self.store.dir.clone();
+        let inbox = self.launch_inbox.clone();
+        let hwnd_bits = self.win.hwnd.0 as isize;
+        let work = target.clone();
+        let spawned = std::thread::Builder::new()
+            .name("orbit-launch".into())
+            .spawn(move || {
+                // SAFETY: COM for this short-lived thread; the shell may need it to launch.
+                let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+                let r = launch::launch(&launch::LaunchSpec::for_target(&work, &dir));
+                inbox.push_and_wake((id, r), hwnd_bits, WM_APP_WORKER);
+                if com {
+                    // SAFETY: balances the successful CoInitializeEx above.
+                    unsafe { CoUninitialize() };
+                }
+            });
+        match spawned {
+            Ok(_) => {
+                self.launching.insert(id);
+            }
+            Err(e) => {
+                log::error!("launch worker failed to start ({e}); launching directly");
+                let spec = launch::LaunchSpec::for_target(&target, &self.store.dir);
+                self.on_launched(id, launch::launch(&spec));
+            }
+        }
+    }
+
+    /// Windows answered a launch: count it and close, or say why it failed.
+    fn on_launched(&mut self, id: ItemId, result: Result<(), launch::LaunchError>) {
+        let now = self.now();
+        self.launching.remove(&id);
+        match result {
+            Ok(()) => {
+                actions::record_launch(&mut self.store, id, now_secs());
+                self.save();
+                self.scene.close(now);
+                // Keep an open Usage leaderboard current.
+                if let Some(s) = &mut self.settings {
+                    s.view.refresh(&self.store.collection);
+                    self.settings_dirty = true;
+                }
+            }
+            Err(e) => {
+                log::warn!("launch of {id:?} failed: {} ({})", e.message, e.code);
+                let name = self
+                    .store
+                    .item(id)
+                    .map_or_else(String::new, |i| i.name.clone());
+                self.scene.show_toast(
+                    format!("Couldn't open {name}: {}", e.message),
+                    vec![id],
+                    now,
+                );
+            }
+        }
+        self.update_bounds();
+        self.dirty = true;
+    }
+
+    /// Takes the picture that the launcher's glass surfaces show blurred behind them: what is
+    /// on the node's monitor right now, before the fan covers it. Only from rest, so the
+    /// launcher's own tiles are never part of it (the small node is, and blurs away).
+    fn capture_backdrop(&mut self) {
+        if self.scene.phase() != Phase::Resting {
+            return;
+        }
+        let m = self.monitor();
+        let s = m.scale();
+        // Only the part of the monitor the launcher can cover from where the node is: the fan
+        // in any direction, its captions, the All-shortcuts panel and menus.
+        let work = RectF::new(0.0, 0.0, m.work.w / s, m.work.h / s);
+        let area = RectF::centered(
+            self.scene.env().node,
+            2.0 * BACKDROP_REACH_DIP,
+            2.0 * BACKDROP_REACH_DIP,
+        )
+        .intersect(&work);
+        let shot = system::capture_screen(
+            (m.work.x + area.x * s).round() as i32,
+            (m.work.y + area.y * s).round() as i32,
+            (area.w * s).round() as i32,
+            (area.h * s).round() as i32,
+            BACKDROP_SHRINK,
+        );
+        let ok = shot.is_some_and(|(w, h, bgra)| {
+            // Layout DIPs covered by one pixel of the shrunken picture.
+            let dips_per_px = BACKDROP_SHRINK as f32 / s;
+            match self.gfx.set_backdrop(
+                w,
+                h,
+                &bgra,
+                dips_per_px,
+                (area.x, area.y),
+                BACKDROP_BLUR_DIP,
+            ) {
+                Ok(()) => true,
+                Err(e) => {
+                    log::warn!("backdrop: {e:#}");
+                    false
+                }
+            }
+        });
+        if !ok {
+            self.gfx.clear_backdrop();
+        }
+    }
+
     fn handle(&mut self, action: SceneAction) {
         let now = self.now();
         match action {
             SceneAction::None => {}
             SceneAction::Close => self.scene.close(now),
-            SceneAction::Launch(id) => {
-                match actions::activate(&mut self.store, id, now_secs(), launch::launch) {
-                    Ok(()) => {
-                        self.scene.close(now);
-                        // Keep an open Usage leaderboard current.
-                        if let Some(s) = &mut self.settings {
-                            s.view.refresh(&self.store.collection);
-                            self.settings_dirty = true;
-                        }
-                    }
-                    Err(e) => {
-                        log::warn!("launch of {id:?} failed: {} ({})", e.message, e.code);
-                        let name = self
-                            .store
-                            .item(id)
-                            .map_or_else(String::new, |i| i.name.clone());
-                        self.scene.show_toast(
-                            format!("Couldn't open {name}: {}", e.message),
-                            vec![id],
-                            now,
-                        );
-                    }
-                }
-            }
+            SceneAction::Launch(id) => self.launch(id),
             SceneAction::Paste => {
                 if let Some(t) = system::clipboard_text() {
                     self.scene.paste(&t, now, &self.store.collection);
@@ -894,8 +1122,14 @@ impl App {
         }
     }
 
+    /// Queues the collection for the background writer; a failure there arrives through
+    /// `save_errors`.
     fn save(&mut self) {
-        if let Err(e) = self.store.save() {
+        if let Err(e) = self
+            .store
+            .snapshot()
+            .and_then(|bytes| self.saver.save(bytes))
+        {
             log::error!("save failed: {e:#}");
             let now = self.now();
             self.scene
@@ -946,7 +1180,7 @@ impl App {
                     return;
                 };
                 let spec = launch::LaunchSpec {
-                    file: "explorer.exe".into(),
+                    file: system::explorer_path().to_string_lossy().into_owned(),
                     params: Some(format!("/select,\"{}\"", p.display())),
                     dir: None,
                 };
@@ -1059,36 +1293,56 @@ impl App {
                     );
                 }
             }
-            Command::Locate => {
-                let was_dir = self.store.item(id).is_some_and(
-                    |i| matches!(&i.target, Target::Path { path } if path.extension().is_none()),
-                );
-                let kind = if was_dir {
-                    system::Pick::Folder
-                } else {
-                    system::Pick::File
-                };
-                let title = format!("Locate {name}");
-                if let Some(p) = self
-                    .modal(|h| system::file_dialog(h, kind, &title, &[("All files", "*.*")], None))
-                {
-                    match self.store.relink(id, &p) {
-                        Ok(()) => {
-                            self.reload_icon(id);
-                            self.save();
-                            self.scene.refresh_from(&self.store.collection);
-                            self.scene
-                                .show_toast(format!("Fixed {name}"), vec![id], now);
-                        }
-                        Err(e) => self.scene.show_toast(
-                            format!("Couldn't use that file: {e}"),
-                            vec![id],
-                            now,
-                        ),
-                    }
-                }
-            }
+            Command::Locate => match self.locate_target(id, self.win.hwnd) {
+                Ok(true) => self
+                    .scene
+                    .show_toast(format!("Fixed {name}"), vec![id], now),
+                Ok(false) => {}
+                Err(e) => self
+                    .scene
+                    .show_toast(format!("Locate failed: {e}"), vec![id], now),
+            },
         }
+    }
+
+    fn locate_target(&mut self, id: ItemId, owner: HWND) -> anyhow::Result<bool> {
+        self.store.ensure_writable()?;
+        let Some(it) = self.store.item(id) else {
+            return Ok(false);
+        };
+        let title = format!("Locate {}", it.name);
+        let kind = match it.path_is_dir {
+            Some(true) => system::Pick::Folder,
+            Some(false) => system::Pick::File,
+            None => match tray::popup_menu(
+                owner,
+                &[
+                    MenuItem::Item {
+                        id: 1,
+                        label: "Locate file...",
+                        enabled: true,
+                    },
+                    MenuItem::Item {
+                        id: 2,
+                        label: "Locate folder...",
+                        enabled: true,
+                    },
+                ],
+            ) {
+                Some(1) => system::Pick::File,
+                Some(2) => system::Pick::Folder,
+                _ => return Ok(false),
+            },
+        };
+        self.modal = true;
+        let picked = system::file_dialog(owner, kind, &title, &[("All files", "*.*")], None);
+        self.modal = false;
+        let Some(path) = picked else { return Ok(false) };
+        self.store.relink(id, &path)?;
+        self.reload_icon(id);
+        self.save();
+        self.scene.refresh_from(&self.store.collection);
+        Ok(true)
     }
 
     fn mods() -> Mods {
@@ -1191,6 +1445,15 @@ impl App {
                     self.handle(a);
                 }
             }
+            WM_CAPTURECHANGED => {
+                // Capture taken away mid-drag (Alt+Tab, lock screen, a system dialog): no
+                // button-up will follow, so stop here rather than let the node trail the pointer.
+                if let Some(d) = self.drag.take()
+                    && d.moved
+                {
+                    self.finish_drag();
+                }
+            }
             WM_RBUTTONUP | WM_CONTEXTMENU => {
                 let p = self.client_dip(lp);
                 let a = self.scene.on_context(p, now);
@@ -1204,6 +1467,10 @@ impl App {
             }
             WM_KEYDOWN | WM_SYSKEYDOWN => {
                 let mods = Self::mods();
+                if wp.0 == 0x0D && !self.scene.is_open() && !self.scene.menu_open() {
+                    self.open(true);
+                    return Some(LRESULT(0));
+                }
                 if let Some(k) = map_key(wp.0 as u32, mods) {
                     let a = self.scene.on_key(k, mods, now, &self.store.collection);
                     self.handle(a);
@@ -1253,6 +1520,24 @@ impl App {
             WM_DISPLAYCHANGE | WM_DPICHANGED => self.refresh_monitors(),
             WM_SETTINGCHANGE => {
                 self.refresh_monitors();
+            }
+            WM_COPYDATA => {
+                // SAFETY: lParam points to the sender's COPYDATASTRUCT, valid for this message.
+                let cds = unsafe { &*(lp.0 as *const COPYDATASTRUCT) };
+                let len = cds.cbData as usize;
+                if cds.dwData != COPYDATA_ADD
+                    || cds.lpData.is_null()
+                    || !len.is_multiple_of(2)
+                    || len > COPYDATA_MAX
+                {
+                    return None;
+                }
+                // SAFETY: the system guarantees `cbData` readable bytes at `lpData`.
+                let bytes = unsafe { std::slice::from_raw_parts(cds.lpData as *const u8, len) };
+                let paths = decode_add_paths(bytes);
+                log::info!("--add from another launch: {} paths", paths.len());
+                self.spawn_drop(paths, Vec::new());
+                return Some(LRESULT(1));
             }
             WM_APP_WORKER | WM_APP_DRAG => self.drain_inboxes(),
             WM_APP_SHOW => self.open(true),
@@ -1416,6 +1701,8 @@ impl App {
         unsafe {
             let _ = RevokeDragDrop(self.win.hwnd);
         }
+        // Everything queued is on disk before the process ends.
+        self.saver.flush();
     }
 
     fn settings_client_px(&self) -> (i32, i32) {
@@ -1465,6 +1752,7 @@ impl App {
                     win,
                     view,
                     dpi: m.dpi,
+                    scan: None,
                 });
                 self.settings_dirty = true;
             }
@@ -1498,12 +1786,7 @@ impl App {
         if let Err(e) = s.win.render(&self.gfx, s.dpi as f32, |g| {
             settings_draw::draw_settings(g, view, settings, size)
         }) {
-            log::error!("settings render: {e:#}");
-            if e.downcast_ref::<windows::core::Error>()
-                .is_some_and(|w| is_device_loss(w.code().0))
-            {
-                self.device_lost = true;
-            }
+            self.on_gfx_error("settings render", e);
         }
     }
 
@@ -1544,7 +1827,7 @@ impl App {
                     && h > 0
                     && let Err(e) = s.win.resize(&self.gfx, w, h)
                 {
-                    log::error!("settings resize: {e:#}");
+                    self.on_gfx_error("settings resize", e);
                 }
                 SettingsAction::None
             }
@@ -1717,6 +2000,34 @@ impl App {
                 self.dirty = true;
                 return;
             }
+            SettingsAction::CheckShortcuts => {
+                self.check_shortcuts();
+                return;
+            }
+            SettingsAction::RestoreCopy(id) | SettingsAction::LocateTarget(id) => {
+                let Some(owner) = self.settings.as_ref().map(|s| s.win.hwnd) else {
+                    return;
+                };
+                let result = if matches!(action, SettingsAction::RestoreCopy(_)) {
+                    health::restore_copy(&self.store, id).map(|_| true)
+                } else {
+                    self.locate_target(id, owner)
+                };
+                match result {
+                    Ok(true) => {
+                        self.reload_icon(id);
+                        self.request_icons();
+                        self.check_shortcuts();
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        if let Some(s) = &mut self.settings {
+                            s.shortcut_report(&format!("Repair failed: {e}"), Vec::new());
+                        }
+                    }
+                }
+                return;
+            }
             SettingsAction::ResetUsage => {
                 ranking::reset_usage(&mut self.store.collection);
                 self.scene
@@ -1731,7 +2042,7 @@ impl App {
             }
             SettingsAction::OpenDataFolder => {
                 let spec = launch::LaunchSpec {
-                    file: "explorer.exe".into(),
+                    file: system::explorer_path().to_string_lossy().into_owned(),
                     params: Some(format!("\"{}\"", self.store.dir.display())),
                     dir: None,
                 };
@@ -1778,8 +2089,18 @@ impl App {
                     None,
                 );
                 let Some(p) = path else { return };
-                match self.store.import(&p) {
+                match self.saver.import(&mut self.store, &p) {
                     Ok(()) => {
+                        // Imported IDs can identify different targets. Discard completions
+                        // and transient UI state from the collection they belonged to.
+                        self.undo = None;
+                        self.launch_inbox = Inbox::default();
+                        self.drop_inbox = Inbox::default();
+                        self.launching.clear();
+                        (self.worker, self.worker_inbox) = icon_worker(self.win.hwnd.0 as isize);
+                        self.icon_failed.clear();
+                        self.scene = Scene::new(self.scene.env().clone());
+                        self.gfx.clear_backdrop();
                         self.gfx.clear_icons();
                         self.requested.clear();
                         self.checked.clear();
@@ -1788,6 +2109,7 @@ impl App {
                         self.refresh_monitors();
                         self.apply_system_settings();
                         if let Some(s) = &mut self.settings {
+                            s.scan = None;
                             s.view.refresh(&self.store.collection);
                         }
                         self.scene
@@ -1961,35 +2283,129 @@ impl App {
             DragEvent::Enter { compatible: true } => self.scene.drag_enter(now),
             DragEvent::Enter { compatible: false } => {}
             DragEvent::Leave => self.scene.drag_leave(now),
-            DragEvent::Drop { paths, urls, .. } => {
-                let inbox = self.drop_inbox.clone();
-                let hwnd_bits = self.win.hwnd.0 as isize;
-                let spawned =
-                    std::thread::Builder::new()
-                        .name("orbit-drop".into())
-                        .spawn(move || {
-                            // SAFETY: COM for this short-lived worker thread (shell link parsing).
-                            let com =
-                                unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
-                            let batch = prepare_drop(&paths, &urls);
-                            inbox.push_and_wake(batch, hwnd_bits, WM_APP_WORKER);
-                            if com {
-                                // SAFETY: balances the successful CoInitializeEx above.
-                                unsafe { CoUninitialize() };
-                            }
-                        });
-                if let Err(e) = spawned {
-                    log::error!("drop worker failed to start: {e}");
-                }
-            }
+            DragEvent::Drop { paths, urls, .. } => self.spawn_drop(paths, urls),
         }
         self.update_bounds();
     }
 
+    /// Reads dropped (or `--add`ed) paths and links on a worker; the result arrives through
+    /// `drop_inbox`.
+    fn spawn_drop(&self, paths: Vec<PathBuf>, urls: Vec<String>) {
+        let inbox = self.drop_inbox.clone();
+        let hwnd_bits = self.win.hwnd.0 as isize;
+        let spawned = std::thread::Builder::new()
+            .name("orbit-drop".into())
+            .spawn(move || {
+                // SAFETY: COM for this short-lived worker thread (shell link parsing).
+                let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+                let batch = prepare_drop(&paths, &urls);
+                inbox.push_and_wake(batch, hwnd_bits, WM_APP_WORKER);
+                if com {
+                    // SAFETY: balances the successful CoInitializeEx above.
+                    unsafe { CoUninitialize() };
+                }
+            });
+        if let Err(e) = spawned {
+            log::error!("drop worker failed to start: {e}");
+        }
+    }
+
     /// Handles everything queued by the icon worker, the drop target and drop workers.
+    fn check_shortcuts(&mut self) {
+        let Some(s) = &mut self.settings else { return };
+        if s.scan.is_some() {
+            return;
+        }
+        let items = self.store.collection.items.clone();
+        let dir = self.store.dir.clone();
+        let hwnd = self.win.hwnd.0 as isize;
+        let scan = Inbox::default();
+        let sender = scan.clone();
+        match std::thread::Builder::new()
+            .name("orbit-check".into())
+            .spawn(move || {
+                sender.push_and_wake(health::scan(&dir, &items), hwnd, WM_APP_WORKER);
+            }) {
+            Ok(_) => {
+                s.scan = Some(scan);
+                s.shortcut_report("Checking shortcuts...", Vec::new());
+            }
+            Err(e) => s.shortcut_report(&format!("Could not start check: {e}"), Vec::new()),
+        }
+        self.settings_dirty = true;
+    }
+
+    fn finish_shortcut_check(&mut self) {
+        use settings_view::{Kind, Row};
+        let Some(s) = self.settings.as_mut() else {
+            return;
+        };
+        let Some(results) = s.scan.as_ref().and_then(|q| q.drain().pop()) else {
+            return;
+        };
+        s.scan = None;
+        let mut rows = Vec::new();
+        for result in results {
+            let Some(it) = self.store.item(result.id) else {
+                continue;
+            };
+            if it.target != result.target || it.origin != result.origin {
+                continue;
+            }
+            let (hint, kind) = match result.problem {
+                Problem::MissingCopy { can_restore: true } => {
+                    ("Orbit copy missing".into(), Kind::RestoreCopy(it.id))
+                }
+                Problem::MissingCopy { can_restore: false } => (
+                    "Orbit copy missing; original unavailable".into(),
+                    Kind::Note,
+                ),
+                Problem::MissingTarget => ("Destination missing".into(), Kind::LocateTarget(it.id)),
+                Problem::Unavailable(error) => (error, Kind::Note),
+            };
+            let row = if kind == Kind::Note {
+                Row {
+                    label: format!("{} - {hint}", it.name),
+                    hint: None,
+                    kind,
+                }
+            } else {
+                Row {
+                    label: it.name.clone(),
+                    hint: Some(hint),
+                    kind,
+                }
+            };
+            rows.push(row);
+        }
+        let status = match rows.len() {
+            0 => "No missing copies or destinations found".into(),
+            1 => "1 issue found".into(),
+            n => format!("{n} issues found"),
+        };
+        s.shortcut_report(&status, rows);
+        self.settings_dirty = true;
+    }
+
     fn drain_inboxes(&mut self) {
+        for request in self.accessibility.requests.drain() {
+            self.accessibility_action(request);
+        }
+        self.finish_shortcut_check();
         for r in self.worker_inbox.drain() {
             self.on_worker(r);
+        }
+        if std::mem::take(&mut self.labels_stale) {
+            self.scene.refresh_from(&self.store.collection);
+        }
+        for (id, r) in self.launch_inbox.drain() {
+            self.on_launched(id, r);
+        }
+        for e in self.save_errors.drain() {
+            let now = self.now();
+            self.scene
+                .show_toast(format!("Couldn't save changes: {e}"), Vec::new(), now);
+            self.update_bounds();
         }
         for e in self.drag_inbox.drain() {
             self.on_drag(e);
@@ -1999,10 +2415,51 @@ impl App {
         }
     }
 
+    fn accessibility_action(&mut self, request: AccessibilityRequest) {
+        let now = self.now();
+        self.scene.activity(now);
+        match request {
+            AccessibilityRequest::Open if !self.scene.menu_open() => self.open(true),
+            AccessibilityRequest::FocusLauncher if !self.scene.is_open() => unsafe {
+                let _ = SetForegroundWindow(self.win.hwnd);
+            },
+            _ if !self.scene.search_available() => return,
+            AccessibilityRequest::FocusSearch => {
+                unsafe {
+                    let _ = SetForegroundWindow(self.win.hwnd);
+                }
+                self.scene.focus_search();
+            }
+            AccessibilityRequest::SetSearch(value) => {
+                self.scene
+                    .replace_search(&value, now, &self.store.collection)
+            }
+            AccessibilityRequest::SelectText(anchor, caret) => {
+                self.scene.focus_search();
+                self.scene.search_field_mut().set_selection(anchor, caret);
+            }
+            AccessibilityRequest::Result(id, action) if self.scene.focus_result(id, now) => {
+                if action == accesskit::Action::Click {
+                    self.handle(SceneAction::Launch(id));
+                } else {
+                    unsafe {
+                        let _ = SetForegroundWindow(self.win.hwnd);
+                    }
+                }
+            }
+            _ => return,
+        }
+        self.request_icons();
+        self.dirty = true;
+    }
+
     /// A drop worker finished reading: add the items, confirm, and animate them in.
     fn on_drop_ready(&mut self, batch: DropBatch) {
         let now = self.now();
         let report = commit_drop(&mut self.store, batch);
+        if !report.added.is_empty() {
+            self.save();
+        }
         log::info!(
             "drop: {} added, {} duplicates, {} failed",
             report.added.len(),
@@ -2049,14 +2506,26 @@ impl App {
         }
         d.moved = true;
         let raw = PointF::new(d.start_node.x + dx, d.start_node.y + dy);
+        let mut changed = false;
         if let Some(m) = system::monitor_at(raw.x as i32, raw.y as i32) {
-            self.mons = system::monitors();
-            self.mon = self.mons.iter().position(|x| x.id == m.id).unwrap_or(0);
+            // Monitors are only enumerated again when the node crosses onto another one (or
+            // its work area changed), not on every mouse move.
+            if self.mons.get(self.mon) != Some(&m) {
+                self.mons = system::monitors();
+                self.mon = self.mons.iter().position(|x| x.id == m.id).unwrap_or(0);
+                changed = true;
+            }
             let p = NodePlacement::from_point(&m, raw);
             let (_, c) = resolve(Some(&p), &self.mons);
             self.node_px = c;
         }
-        self.apply_env();
+        if changed {
+            self.apply_env();
+        } else {
+            let node = self.dip_from_px(self.node_px.x, self.node_px.y);
+            self.scene.set_node(node);
+            self.dirty = true;
+        }
         self.update_bounds();
     }
 
@@ -2064,9 +2533,11 @@ impl App {
         let m = self.monitor();
         self.store.collection.settings.placement =
             Some(NodePlacement::from_point(&m, self.node_px));
-        if let Err(e) = self.store.save() {
-            log::error!("saving placement: {e:#}");
-        }
+        self.save();
+        // The drag only moved the node; bring the rest of the environment (and icons, if the
+        // new monitor has another scale) up to date once.
+        self.apply_env();
+        self.request_icons();
     }
 }
 
@@ -2119,5 +2590,24 @@ pub fn run(app: Rc<RefCell<App>>) {
                 MsgWaitForMultipleObjectsEx(None, timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn add_paths_survive_the_trip_to_the_running_instance() {
+        let paths = vec![
+            PathBuf::from(r"C:\Users\me\Desktop\Blender.lnk"),
+            PathBuf::from(r"D:\Games\Spiel - Aerger\start.exe"),
+        ];
+        let bytes = encode_add_paths(&paths);
+        assert_eq!(bytes.len() % 2, 0);
+        assert_eq!(decode_add_paths(&bytes), paths);
+        assert!(decode_add_paths(&[]).is_empty());
+        // A stray odd byte or doubled separators never produce empty paths.
+        assert_eq!(decode_add_paths(&[0, 0, 0, 0, 65, 0, 0, 0, 7]).len(), 1);
     }
 }

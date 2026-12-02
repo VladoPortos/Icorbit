@@ -3,6 +3,8 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::thread;
 use std::time::UNIX_EPOCH;
@@ -55,20 +57,51 @@ enum Job {
         src: IconSource,
         px: u32,
     },
-    Exists {
-        id: ItemId,
-        path: Option<PathBuf>,
-    },
 }
 
-/// Handle to the worker thread; dropping it stops the thread after the current job.
+/// Handle to the worker threads; dropping it stops them after their current job.
 pub struct IconCache {
+    stopped: Arc<AtomicBool>,
     tx: Sender<Job>,
+    /// Existence checks get their own thread: one unreachable network path can block for tens
+    /// of seconds and must not hold up every icon queued behind it.
+    tx_exists: Sender<(ItemId, Option<PathBuf>)>,
+}
+
+impl Drop for IconCache {
+    fn drop(&mut self) {
+        self.stopped.store(true, Ordering::Relaxed);
+    }
 }
 
 impl IconCache {
-    pub fn spawn(cache_dir: PathBuf, notify: impl Fn(WorkerResult) + Send + 'static) -> IconCache {
+    pub fn spawn(
+        cache_dir: PathBuf,
+        notify: impl Fn(WorkerResult) + Send + Sync + 'static,
+    ) -> IconCache {
+        let notify = Arc::new(notify);
+        let stopped = Arc::new(AtomicBool::new(false));
+        let checker_stopped = stopped.clone();
+        let icons_stopped = stopped.clone();
         let (tx, rx) = mpsc::channel::<Job>();
+        let (tx_exists, rx_exists) = mpsc::channel::<(ItemId, Option<PathBuf>)>();
+        let report = std::sync::Arc::clone(&notify);
+        let checker = thread::Builder::new()
+            .name("orbit-exists".into())
+            .spawn(move || {
+                while let Ok((id, path)) = rx_exists.recv() {
+                    if checker_stopped.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    report(WorkerResult::Exists {
+                        id,
+                        exists: path.is_none_or(|p| p.exists()),
+                    });
+                }
+            });
+        if let Err(e) = checker {
+            log::error!("existence worker failed to start: {e}");
+        }
         let spawned = thread::Builder::new()
             .name("orbit-icons".into())
             .spawn(move || {
@@ -81,11 +114,10 @@ impl IconCache {
                 }
                 .ok();
                 while let Ok(job) = rx.recv() {
+                    if icons_stopped.load(Ordering::Relaxed) {
+                        break;
+                    }
                     let result = match job {
-                        Job::Exists { id, path } => WorkerResult::Exists {
-                            id,
-                            exists: path.is_none_or(|p| p.exists()),
-                        },
                         Job::Icon { id, src, px } => {
                             match load_or_extract(wic.as_ref(), &cache_dir, &src, px) {
                                 Ok((w, h, bgra, cached)) => WorkerResult::Icon(IconResult {
@@ -113,7 +145,11 @@ impl IconCache {
         if let Err(e) = spawned {
             log::error!("icon worker failed to start: {e}");
         }
-        IconCache { tx }
+        IconCache {
+            stopped,
+            tx,
+            tx_exists,
+        }
     }
 
     pub fn request_icon(&self, id: ItemId, src: IconSource, px: u32) {
@@ -122,7 +158,7 @@ impl IconCache {
 
     /// `None` path means there is nothing to check (e.g. a web link) and reports `exists`.
     pub fn check_exists(&self, id: ItemId, path: Option<PathBuf>) {
-        let _ = self.tx.send(Job::Exists { id, path });
+        let _ = self.tx_exists.send((id, path));
     }
 }
 
@@ -168,15 +204,14 @@ fn load_or_extract(
     }
     let (w, h, bgra) = extract(src, px)?;
     if let Some(wic) = wic {
-        let tmp = file.with_extension("tmp");
-        match write_png_file(wic, &tmp, w, h, &bgra)
-            .and_then(|_| fs::rename(&tmp, &file).map_err(Into::into))
-        {
-            Ok(()) => {}
-            Err(e) => {
-                let _ = fs::remove_file(&tmp);
-                log::warn!("could not cache icon: {e:#}");
-            }
+        let cache = || -> anyhow::Result<()> {
+            let tmp = tempfile::NamedTempFile::new_in(dir)?.into_temp_path();
+            write_png_file(wic, &tmp, w, h, &bgra)?;
+            tmp.persist(&file)?;
+            Ok(())
+        };
+        if let Err(e) = cache() {
+            log::warn!("could not cache icon: {e:#}");
         }
     }
     Ok((w, h, bgra, false))
