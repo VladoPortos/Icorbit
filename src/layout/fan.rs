@@ -12,7 +12,7 @@ pub const MAX_TILES: usize = 12;
 /// Most-used tiles are drawn larger (rank 0..5); everything else uses the base size.
 pub const EMPHASIS: [f32; 5] = [1.5, 1.3, 1.3, 1.1, 1.1];
 /// Preferred distance from node centre to the arc (DIP), matching the reference proportions.
-const PREFERRED_REACH: f32 = 490.0;
+const PREFERRED_REACH: f32 = 400.0;
 /// Arc radius as a multiple of the reach: the arc centre sits 0.65·reach behind the node.
 const ARC_RATIO: f32 = 1.65;
 const MAX_WIDTH: f32 = 950.0;
@@ -27,7 +27,7 @@ const TILE_GAP: f32 = 6.0;
 const EDGE_MARGIN: f32 = 8.0;
 const NODE_CLEAR: f32 = 18.0;
 /// Preferred gap between the controls block and the central tile.
-const CONTROLS_GAP: f32 = 60.0;
+const CONTROLS_GAP: f32 = 84.0;
 
 #[derive(Debug, Clone)]
 pub struct FanInput {
@@ -201,7 +201,7 @@ impl Attempt<'_> {
             c.y - d.y * (radius - self.reach),
         );
 
-        // Angular positions along the arc, rank 0 at angle 0.
+        // Angular positions along the arc, keeping the highest-ranked tile on the axis.
         let vis = visual_order(self.n);
         let mut theta = vec![0.0f32; self.n];
         let mut acc = 0.0;
@@ -323,7 +323,7 @@ impl FanLayout {
             .map(|s| s.max(min_scale))
             .collect();
         let reaches: Vec<f32> = (0..20)
-            .map(|i| PREFERRED_REACH + 150.0 - 30.0 * i as f32)
+            .map(|i| PREFERRED_REACH + 240.0 - 30.0 * i as f32)
             .collect();
         let reach_order: Vec<f32> = {
             // Preferred reach first, then progressively closer, then further (sideways fans).

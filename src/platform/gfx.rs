@@ -90,6 +90,8 @@ pub enum Align {
     Trailing,
 }
 
+type FormatKey = (u32, i32, Align, &'static str);
+
 pub struct Gfx {
     pub d3d: ID3D11Device,
     pub dxgi: IDXGIDevice,
@@ -99,7 +101,7 @@ pub struct Gfx {
     pub dwrite: IDWriteFactory,
     pub wic: IWICImagingFactory,
     brush: ID2D1SolidColorBrush,
-    formats: RefCell<HashMap<(u32, i32, Align), IDWriteTextFormat>>,
+    formats: RefCell<HashMap<FormatKey, IDWriteTextFormat>>,
     /// Measured text widths per (size ×10, weight).
     widths: RefCell<HashMap<(u32, i32), HashMap<String, f32>>>,
     icons: HashMap<ItemId, ID2D1Bitmap1>,
@@ -292,14 +294,33 @@ impl Gfx {
         weight: DWRITE_FONT_WEIGHT,
         align: Align,
     ) -> anyhow::Result<IDWriteTextFormat> {
-        let key = ((size * 10.0).round() as u32, weight.0, align);
+        self.font_format(FONT_FAMILY, size, weight, align)
+    }
+
+    pub fn symbol_format(&self, size: f32) -> anyhow::Result<IDWriteTextFormat> {
+        self.font_format(
+            "Segoe MDL2 Assets",
+            size,
+            windows::Win32::Graphics::DirectWrite::DWRITE_FONT_WEIGHT_NORMAL,
+            Align::Center,
+        )
+    }
+
+    fn font_format(
+        &self,
+        family: &'static str,
+        size: f32,
+        weight: DWRITE_FONT_WEIGHT,
+        align: Align,
+    ) -> anyhow::Result<IDWriteTextFormat> {
+        let key = ((size * 10.0).round() as u32, weight.0, align, family);
         if let Some(f) = self.formats.borrow().get(&key) {
             return Ok(f.clone());
         }
         // SAFETY: DirectWrite factory calls with valid strings.
         let f = unsafe {
             let f = self.dwrite.CreateTextFormat(
-                &HSTRING::from(FONT_FAMILY),
+                &HSTRING::from(family),
                 None,
                 weight,
                 DWRITE_FONT_STYLE_NORMAL,

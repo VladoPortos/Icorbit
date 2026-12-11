@@ -2,21 +2,23 @@
 
 use super::{PointF, RectF};
 
-pub const CELL: f32 = 76.0;
-pub const CELL_GAP: f32 = 14.0;
+pub const CELL: f32 = 96.0;
+pub const CELL_GAP: f32 = 6.0;
 pub const PAD: f32 = 20.0;
-/// Search field + one row of group chips above the grid.
-pub const HEADER: f32 = 112.0;
+/// Navigation, search field and one row of group chips above the grid.
+pub const HEADER: f32 = 168.0;
 /// Each extra (wrapped) chip row adds this much header height: chip height + row gap.
 pub const CHIP_ROW: f32 = 38.0;
+pub const COMPACT_SAVING: f32 = 50.0;
 const MAX_COLUMNS: usize = 6;
 const MAX_PANEL_H: f32 = 600.0;
 const EDGE_MARGIN: f32 = 8.0;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct GridLayout {
-    /// Cell rects (row-major, already offset by `scroll`); may lie outside `viewport`.
-    pub cells: Vec<RectF>,
+    pub count: usize,
+    /// On short screens, back, search and editing actions share the first row.
+    pub compact: bool,
     pub panel: RectF,
     /// Area of the panel where cells are visible (clip rect).
     pub viewport: RectF,
@@ -26,7 +28,31 @@ pub struct GridLayout {
 }
 
 impl GridLayout {
-    /// `anchor` is the preferred panel centre; the panel is clamped into `work_area`.
+    /// Cell rectangles are addressed in constant time instead of allocating
+    /// the entire collection for every pointer move, animation and hit test.
+    pub fn cell(&self, index: usize) -> RectF {
+        let pitch = CELL + CELL_GAP;
+        RectF::new(
+            self.viewport.x + (index % self.columns) as f32 * pitch,
+            self.viewport.y + (index / self.columns) as f32 * pitch - self.scroll,
+            CELL,
+            CELL,
+        )
+    }
+
+    /// Intersecting cells only, in row-major order. Padding prefetches icons
+    /// one row beyond the viewport and includes rotating tiles at clip edges.
+    pub fn visible(&self, pad: f32) -> impl Iterator<Item = (usize, RectF)> + '_ {
+        let pitch = CELL + CELL_GAP;
+        let start = ((self.scroll - pad) / pitch).floor().max(0.0) as usize * self.columns;
+        let end = ((self.scroll + self.viewport.h + pad) / pitch).ceil() as usize * self.columns;
+        let clip = self.viewport.inflate(pad);
+        (start..end.min(self.count))
+            .map(|i| (i, self.cell(i)))
+            .filter(move |(_, r)| clip.intersects(r))
+    }
+
+    /// The anchor is the preferred panel centre; the panel is clamped into `work_area`.
     pub fn compute(anchor: PointF, work_area: RectF, count: usize, scroll: f32) -> GridLayout {
         Self::compute_fixed(anchor, work_area, count, count, scroll)
     }
@@ -81,7 +107,11 @@ impl GridLayout {
     ) -> GridLayout {
         let safe = work_area.inflate(-EDGE_MARGIN);
         let pitch = CELL + CELL_GAP;
-        let header = Self::header_h(chip_rows);
+        let mut header = Self::header_h(chip_rows);
+        let compact = max_h.min(safe.h) < header + CELL + PAD && safe.w >= 460.0;
+        if compact {
+            header -= COMPACT_SAVING;
+        }
         let columns = Self::columns_for(work_area);
         let rows_for = |n: usize| n.div_ceil(columns).max(1);
         let panel_content_h = rows_for(panel_count) as f32 * pitch - CELL_GAP;
@@ -94,19 +124,9 @@ impl GridLayout {
         let viewport = RectF::new(panel.x + PAD, panel.y + header, w - 2.0 * PAD, view_h);
         let max_scroll = (content_h - view_h).max(0.0);
         let scroll = scroll.clamp(0.0, max_scroll);
-        let cells = (0..count)
-            .map(|i| {
-                let (r, c) = (i / columns, i % columns);
-                RectF::new(
-                    viewport.x + c as f32 * pitch,
-                    viewport.y + r as f32 * pitch - scroll,
-                    CELL,
-                    CELL,
-                )
-            })
-            .collect();
         GridLayout {
-            cells,
+            count,
+            compact,
             panel,
             viewport,
             columns,
@@ -169,7 +189,11 @@ impl GridLayout {
             .into_iter()
             .max_by(|&a, &b| sides[a].1.total_cmp(&sides[b].1))
             .unwrap_or(0);
-        let max_h = sides[i].1.max(Self::header_h(chip_rows) + CELL + PAD);
+        let mut min_h = Self::header_h(chip_rows) + CELL + PAD;
+        if safe.w >= 460.0 {
+            min_h -= COMPACT_SAVING;
+        }
+        let max_h = sides[i].1.max(min_h);
         let h = h.min(max_h);
         (anchor_for(i, h), max_h)
     }
@@ -185,11 +209,11 @@ mod tests {
         let g = GridLayout::compute(PointF::new(960.0, 1000.0), wa, 68, 0.0);
         assert_eq!(g.columns, 6);
         assert!(wa.contains_rect(&g.panel));
-        assert_eq!(g.cells.len(), 68);
+        assert_eq!(g.count, 68);
         // row-major
-        assert_eq!(g.cells[1].y, g.cells[0].y);
-        assert!(g.cells[6].y > g.cells[0].y);
-        assert!(g.cells.iter().take(6).all(|c| g.viewport.contains_rect(c)));
+        assert_eq!(g.cell(1).y, g.cell(0).y);
+        assert!(g.cell(6).y > g.cell(0).y);
+        assert!((0..6).all(|i| g.viewport.contains_rect(&g.cell(i))));
         assert!(g.max_scroll > 0.0);
 
         let narrow = RectF::new(0.0, 0.0, 420.0, 600.0);
@@ -255,12 +279,42 @@ mod tests {
         assert_eq!(GridLayout::header_h(0), HEADER);
     }
     #[test]
+    fn short_display_uses_one_toolbar_row_to_keep_clear_of_the_node() {
+        let node = PointF::new(341.0, 304.0);
+        let layout = placed(node, -90.0, RectF::new(0.0, 0.0, 682.0, 378.0), 20);
+        assert!(layout.compact);
+        assert!(layout.panel.bottom() <= node.y - 40.0);
+        assert!(layout.viewport.h >= CELL);
+    }
+
+    #[test]
+    fn windowed_cells_match_a_full_scan_including_partial_rows() {
+        for n in [0, 1, 7, 5000] {
+            for scroll in [0.0, 95.0, 96.0, 101.5, 102.0, 11800.25, 1.0e6] {
+                let l = GridLayout::compute(
+                    PointF::default(),
+                    RectF::new(0.0, 0.0, 1920.0, 1080.0),
+                    n,
+                    scroll,
+                );
+                for pad in [0.0, 3.0, CELL + CELL_GAP] {
+                    let actual: Vec<_> = l.visible(pad).map(|(i, _)| i).collect();
+                    let expected: Vec<_> = (0..n)
+                        .filter(|i| l.viewport.inflate(pad).intersects(&l.cell(*i)))
+                        .collect();
+                    assert_eq!(actual, expected);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn grid_scroll_is_clamped() {
         let wa = RectF::new(0.0, 0.0, 1920.0, 1040.0);
         let top = GridLayout::compute(PointF::new(960.0, 500.0), wa, 68, 0.0);
         let way = GridLayout::compute(PointF::new(960.0, 500.0), wa, 68, 1e6);
         assert_eq!(way.scroll, way.max_scroll);
-        assert!(way.cells[0].y < top.cells[0].y);
+        assert!(way.cell(0).y < top.cell(0).y);
         let few = GridLayout::compute(PointF::new(960.0, 500.0), wa, 3, 50.0);
         assert_eq!(few.max_scroll, 0.0);
         assert_eq!(few.scroll, 0.0);

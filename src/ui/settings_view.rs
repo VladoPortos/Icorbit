@@ -7,7 +7,7 @@ use crate::model::settings::{Hotkey, IDLE_OPACITY_MAX, MotionPref, Settings};
 use crate::model::store::Collection;
 use crate::ui::textfield::TextField;
 
-/// Settings pages, shown as a segmented tab strip under the title.
+/// Settings pages, shown in a fixed navigation rail.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
     General,
@@ -131,23 +131,20 @@ const OPACITY_STEP: u8 = 10;
 pub const FREQ_MIN: u8 = 3;
 pub const FREQ_MAX: u8 = 20;
 
-pub const WIDTH: f32 = 560.0;
-pub const PAD: f32 = 28.0;
-/// Title band including the tab strip; rows scroll underneath it.
-pub const TITLE_H: f32 = 128.0;
-/// Top of the tab strip inside the title band.
-const TABS_Y: f32 = 76.0;
-const TABS_H: f32 = 38.0;
-const HEADER_H: f32 = 40.0;
-const ROW_H: f32 = 58.0;
+pub const WIDTH: f32 = 748.0;
+pub const SIDEBAR: f32 = 174.0;
+pub const PAD: f32 = 26.0;
+pub const TITLE_H: f32 = 86.0;
+pub const MAX_HEIGHT: f32 = 650.0;
 
 fn row_height(kind: &Kind) -> f32 {
     match kind {
-        Kind::Header => HEADER_H,
-        Kind::UsageSummary => 92.0,
-        Kind::Leader(_) => 46.0,
-        Kind::GroupShare => 84.0,
-        _ => ROW_H,
+        Kind::Header => 39.0,
+        Kind::UsageSummary => 64.0,
+        Kind::Leader(_) => 38.0,
+        Kind::GroupShare => 54.0,
+        Kind::Note => 42.0,
+        _ => 64.0,
     }
 }
 
@@ -263,6 +260,7 @@ pub struct SettingsView {
     pub scroll: f32,
     pub hotkey_error: Option<String>,
     pub usage: UsageStats,
+    pub width: f32,
 }
 
 fn row(label: &str, hint: Option<&str>, kind: Kind) -> Row {
@@ -275,10 +273,10 @@ fn row(label: &str, hint: Option<&str>, kind: Kind) -> Row {
 
 fn pages(c: &Collection, usage: &UsageStats) -> Vec<Vec<Row>> {
     let general = vec![
-        row("Launcher", None, Kind::Header),
+        row("Activation", None, Kind::Header),
         row(
             "Global shortcut",
-            Some("Opens Orbit from anywhere, even when hidden"),
+            Some("Open Orbit even when the button is hidden"),
             Kind::Hotkey,
         ),
         row(
@@ -288,12 +286,13 @@ fn pages(c: &Collection, usage: &UsageStats) -> Vec<Vec<Row>> {
         ),
         row(
             "Idle node opacity",
-            Some("How visible the node stays while idle · 0 % hides it"),
+            Some("Set to 0% to hide the button completely"),
             Kind::Stepper(Field::IdleOpacity),
         ),
+        row("Fan layout", None, Kind::Header),
         row(
             "Fan direction",
-            Some("Automatic: towards free space, upwards first"),
+            Some("Automatic opens upward when space allows"),
             Kind::Choice(Field::FanDirection),
         ),
         row(
@@ -308,12 +307,12 @@ fn pages(c: &Collection, usage: &UsageStats) -> Vec<Vec<Row>> {
         ),
         row(
             "Motion",
-            Some("Follow Windows, or force reduced or full"),
+            Some("Use system, reduced or full animation"),
             Kind::Choice(Field::Motion),
         ),
     ];
     let desktop = vec![
-        row("Desktop", None, Kind::Header),
+        row("Visibility", None, Kind::Header),
         row(
             "Reveal near the node",
             Some("Show the hidden node when the pointer comes close"),
@@ -337,29 +336,37 @@ fn pages(c: &Collection, usage: &UsageStats) -> Vec<Vec<Row>> {
             Kind::RestoreDesktop,
         ),
     ];
-    let mut groups = vec![row("Groups", None, Kind::Header)];
-    groups.extend(
-        c.groups
+    let mut groups = vec![row("Shortcut groups", None, Kind::Header)];
+    groups.extend(c.groups.iter().map(|g| {
+        let count = c
+            .items
             .iter()
-            .map(|g| row(&g.label, None, Kind::Group(g.id.clone()))),
-    );
+            .filter(|item| item.group.as_ref() == Some(&g.id))
+            .count();
+        let hint = if count == 1 {
+            "1 shortcut".to_owned()
+        } else {
+            format!("{count} shortcuts")
+        };
+        row(&g.label, Some(&hint), Kind::Group(g.id.clone()))
+    }));
     groups.push(row(
         "New group",
-        Some("Also with + in All shortcuts"),
+        Some("You can also use + in All shortcuts"),
         Kind::AddGroup,
     ));
-    let mut usage_rows = vec![
-        row("Overview", None, Kind::Header),
-        row("Summary", None, Kind::UsageSummary),
-        row("Most launched", None, Kind::Header),
-    ];
+    let mut usage_rows = vec![row("Summary", None, Kind::UsageSummary)];
     if usage.leaders.is_empty() {
         usage_rows.push(row(
-            "No launches yet · shortcuts you open through Orbit appear here",
+            "Open a shortcut through Orbit to see it here.",
             None,
             Kind::Note,
         ));
     } else {
+        for _ in usage.groups.chunks(3) {
+            usage_rows.push(row("Launches per group", None, Kind::GroupShare));
+        }
+        usage_rows.push(row("Most launched", None, Kind::Header));
         usage_rows.extend(
             usage
                 .leaders
@@ -367,16 +374,9 @@ fn pages(c: &Collection, usage: &UsageStats) -> Vec<Vec<Row>> {
                 .enumerate()
                 .map(|(i, l)| row(&l.name, None, Kind::Leader(i))),
         );
-        usage_rows.push(row("By group", None, Kind::Header));
-        usage_rows.push(row("Launches per group", None, Kind::GroupShare));
     }
-    usage_rows.push(row(
-        "Only launches made through Orbit are counted · reset them on the Data tab",
-        None,
-        Kind::Note,
-    ));
     let data = vec![
-        row("Data", None, Kind::Header),
+        row("Collection", None, Kind::Header),
         row(
             "Backup",
             Some("Shortcuts, groups and preferences"),
@@ -417,6 +417,7 @@ impl SettingsView {
             scroll: 0.0,
             hotkey_error: None,
             usage,
+            width: WIDTH,
         };
         v.focus = v.first_focusable();
         v
@@ -492,12 +493,14 @@ impl SettingsView {
             .position(|p| p.iter().any(|r| r.label == label))
     }
 
-    /// Segments of the tab strip.
+    /// Collapse the rail to icons on narrow high-DPI desktops.
+    pub fn sidebar(&self) -> f32 {
+        if self.width < 710.0 { 64.0 } else { SIDEBAR }
+    }
+
     pub fn tab_rects(&self) -> Vec<RectF> {
-        let n = Tab::ALL.len() as f32;
-        let w = (WIDTH - 2.0 * PAD) / n;
         (0..Tab::ALL.len())
-            .map(|i| RectF::new(PAD + i as f32 * w, TABS_Y, w, TABS_H))
+            .map(|i| RectF::new(12.0, 88.0 + i as f32 * 46.0, self.sidebar() - 24.0, 40.0))
             .collect()
     }
 
@@ -520,6 +523,11 @@ impl SettingsView {
     pub fn editing_text(&self) -> Option<(String, usize)> {
         self.editing.as_ref().map(|(_, f)| (f.text(), f.caret()))
     }
+    pub fn editing_selection(&self) -> Option<(usize, usize)> {
+        self.editing
+            .as_ref()
+            .and_then(|(_, field)| field.selection())
+    }
     pub fn editing_id(&self) -> Option<&GroupId> {
         self.editing.as_ref().map(|(g, _)| g)
     }
@@ -541,7 +549,12 @@ impl SettingsView {
             .iter()
             .map(|r| {
                 let h = row_height(&r.kind);
-                let rect = RectF::new(PAD, y, WIDTH - 2.0 * PAD, h);
+                let rect = RectF::new(
+                    self.sidebar() + PAD,
+                    y,
+                    self.width - self.sidebar() - 2.0 * PAD,
+                    h,
+                );
                 y += h;
                 rect
             })
@@ -617,6 +630,9 @@ impl SettingsView {
     }
 
     pub fn hit(&self, p: PointF) -> Option<(usize, Part)> {
+        if p.y < TITLE_H || p.x < self.sidebar() {
+            return None;
+        }
         let rects = self.row_rects();
         let idx = rects.iter().position(|r| r.contains(p))?;
         for part in [Part::Minus, Part::Plus] {
@@ -1214,6 +1230,22 @@ mod tests {
         assert_eq!(s.fan_direction, FanDirection::Left, "wraps backwards");
         v.adjust(1, &mut s);
         assert_eq!(s.fan_direction, FanDirection::Auto);
+    }
+
+    #[test]
+    fn scrolling_never_leaves_a_hidden_control_clickable_under_the_heading() {
+        let (mut v, _) = view();
+        v.width = 660.0;
+        v.scroll = 100.0;
+        let hidden = v.control_rect("Global shortcut", Part::Main).unwrap();
+        assert!(hidden.center().y < TITLE_H);
+        assert_eq!(v.hit(hidden.center()), None);
+        assert!(v.tab_rects().iter().all(|r| r.right() <= v.sidebar()));
+        assert!(
+            v.row_rects()
+                .iter()
+                .all(|r| r.x >= v.sidebar() && r.right() <= v.width)
+        );
     }
 
     #[test]

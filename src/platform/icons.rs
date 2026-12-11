@@ -198,7 +198,8 @@ fn load_or_extract(
         && file.exists()
     {
         match read_png(wic, &file) {
-            Ok((w, h, bgra)) => return Ok((w, h, bgra, true)),
+            Ok((w, h, bgra)) if !is_padded_icon(w, h, &bgra) => return Ok((w, h, bgra, true)),
+            Ok(_) => {} // Retry older jumbo cache entries with excessive padding.
             Err(e) => log::warn!("bad icon cache file {}: {e:#}", file.display()),
         }
     }
@@ -219,6 +220,39 @@ fn load_or_extract(
 
 /// Extracts an icon synchronously (premultiplied BGRA). Requires COM on the calling thread.
 pub fn extract(src: &IconSource, px: u32) -> anyhow::Result<(u32, u32, Vec<u8>)> {
+    let (w, h, pixels) = extract_at(src, px)?;
+    // Older programs sometimes provide a 32 px icon inside a 256 px shell
+    // image. Ask the shell for the native small size instead of magnifying its frame.
+    if px > 48
+        && is_padded_icon(w, h, &pixels)
+        && let Ok(small) = extract_at(src, 48)
+        && !is_padded_icon(small.0, small.1, &small.2)
+    {
+        return Ok(small);
+    }
+    Ok((w, h, pixels))
+}
+
+fn is_padded_icon(w: u32, h: u32, pixels: &[u8]) -> bool {
+    if w < 128 || w != h {
+        return false;
+    }
+    let side = w as usize;
+    let mut found = false;
+    for (i, p) in pixels.chunks_exact(4).enumerate() {
+        if p[3] < 128 {
+            continue;
+        }
+        let middle = side / 4..side - side / 4;
+        if !middle.contains(&(i % side)) || !middle.contains(&(i / side)) {
+            return false;
+        }
+        found = true;
+    }
+    found
+}
+
+fn extract_at(src: &IconSource, px: u32) -> anyhow::Result<(u32, u32, Vec<u8>)> {
     match src {
         IconSource::Shell { path } => {
             let ext = path
@@ -427,7 +461,18 @@ fn read_png(wic: &IWICImagingFactory, path: &Path) -> anyhow::Result<(u32, u32, 
 
 #[cfg(test)]
 mod tests {
-    use super::normalize_alpha;
+    use super::{is_padded_icon, normalize_alpha};
+
+    #[test]
+    fn padded_shell_bitmaps_are_detected_but_regular_art_is_preserved() {
+        let mut px = vec![0; 256 * 256 * 4];
+        assert!(!is_padded_icon(256, 256, &px));
+        px[(128 * 256 + 128) * 4 + 3] = 255;
+        px[3] = 30;
+        assert!(is_padded_icon(256, 256, &px));
+        px[3] = 255;
+        assert!(!is_padded_icon(256, 256, &px));
+    }
 
     #[test]
     fn straight_alpha_is_premultiplied_and_opaque_icons_get_alpha() {

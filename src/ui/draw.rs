@@ -19,15 +19,16 @@ use windows_numerics::{Matrix3x2, Vector2};
 use crate::layout::{PointF, RectF};
 use crate::model::item::ItemId;
 use crate::platform::gfx::{Align, Color, Gfx};
-use crate::ui::parts::{self, ControlsParts};
+use crate::ui::parts;
 
-pub const ACCENT: Color = Color::hex(0x3D8BFF, 1.0);
-const TILE_TOP: Color = Color::hex(0x2A2F39, 0.86);
-const TILE_BOTTOM: Color = Color::hex(0x121419, 0.82);
-const TILE_HOVER_TOP: Color = Color::hex(0x343B4B, 0.92);
-const TILE_HOVER_BOTTOM: Color = Color::hex(0x171A21, 0.88);
+pub const ACCENT: Color = Color::hex(0x75EAD3, 1.0);
+pub const INK: Color = Color::hex(0x08231F, 1.0);
+const TILE_TOP: Color = Color::hex(0x283244, 0.96);
+const TILE_BOTTOM: Color = Color::hex(0x0B111D, 0.98);
+const TILE_HOVER_TOP: Color = Color::hex(0x313D52, 0.96);
+const TILE_HOVER_BOTTOM: Color = Color::hex(0x101727, 0.98);
 /// Cool white used for light effects (rim light, orbit line, node pulse).
-const LIGHT: Color = Color::hex(0xBFD8FF, 1.0);
+const LIGHT: Color = Color::hex(0x9DEDE5, 1.0);
 const WHITE: Color = Color::hex(0xFFFFFF, 1.0);
 
 // Keys of the cached gradient brushes (see `Gfx::linear_brush`).
@@ -45,15 +46,14 @@ const RIM: [(f32, Color); 3] = [
     (0.45, Color::hex(0xFFFFFF, 0.08)),
     (1.0, Color::hex(0xFFFFFF, 0.05)),
 ];
-const TEXT: Color = Color::hex(0xFFFFFF, 0.92);
-const TEXT_DIM: Color = Color::hex(0xFFFFFF, 0.60);
-const FIELD: Color = Color::hex(0x0E1015, 0.58);
+pub const TEXT: Color = Color::hex(0xF5F8FF, 1.0);
+pub const TEXT_DIM: Color = Color::hex(0xAAB9CD, 1.0);
+const FIELD: Color = Color::hex(0x070E19, 0.78);
 const FIELD_BORDER: Color = Color::hex(0xFFFFFF, 0.18);
 const SHADOW: Color = Color::hex(0x000000, 1.0);
 const AMBER: Color = Color::hex(0xF5A524, 1.0);
-pub const TAB_FONT: f32 = 16.0;
+pub const TAB_FONT: f32 = 14.5;
 pub const SEARCH_FONT: f32 = 15.5;
-const ALL_FONT: f32 = 15.0;
 
 #[derive(Debug, Clone)]
 pub struct TileVisual<'a> {
@@ -79,6 +79,13 @@ pub struct ControlsVisual<'a> {
     pub tabs: Vec<&'a str>,
     pub active_tab: usize,
     pub hover_tab: Option<usize>,
+    pub page: usize,
+    pub pages: usize,
+    pub arrow_hover: Option<usize>,
+    pub page_hover: Option<usize>,
+    pub settings_hover: bool,
+    pub clear_hover: bool,
+    pub selection: Option<(usize, usize)>,
     pub focus_tab: Option<usize>,
     pub search_text: String,
     pub search_focused: bool,
@@ -113,8 +120,6 @@ pub struct Frame<'a> {
     pub arc: Option<ArcVisual>,
     pub tiles: Vec<TileVisual<'a>>,
     pub controls: Option<ControlsVisual<'a>>,
-    /// (page, pages, centre)
-    pub page: Option<(usize, usize, PointF)>,
     pub grid: Option<GridVisual<'a>>,
     pub toast: Option<ToastVisual>,
     pub menu: Option<MenuVisual>,
@@ -156,6 +161,7 @@ pub struct CaptionVisual {
 pub struct MenuRow {
     pub rect: RectF,
     pub label: String,
+    pub glyph: u16,
     pub checked: bool,
     pub hover: bool,
     pub danger: bool,
@@ -376,6 +382,25 @@ impl<'g> Painter<'g> {
         };
     }
 
+    /// Windows' built-in MDL2 symbols, centred within a square in DIPs.
+    pub fn glyph(&self, symbol: u16, center: PointF, size: f32, color: Color) {
+        let Ok(format) = self.g.symbol_format(size) else {
+            return;
+        };
+        let area = RectF::centered(center, size + 8.0, size + 8.0);
+        // SAFETY: single UTF-16 glyph, drawn with our DirectWrite format.
+        unsafe {
+            self.g.dc.DrawText(
+                &[symbol],
+                &format,
+                &rect(&area),
+                self.g.brush(color),
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+    }
+
     pub fn bitmap(&self, id: ItemId, r: &RectF, opacity: f32) -> bool {
         let Some(b) = self.g.icon(id) else {
             return false;
@@ -540,7 +565,7 @@ impl<'g> Painter<'g> {
         };
         let key = G_SURFACE | (q(top) ^ q(bottom).rotate_left(7)) << 4;
         self.backdrop(r, radius, a);
-        let body = a * self.thin(0.22);
+        let body = a * self.thin(0.10);
         match self.vertical(key, &[(0.0, top), (1.0, bottom)], r, body) {
             Some(b) => self.fill_rrect_with(r, radius, &b),
             None => self.fill_rrect(r, radius, top.alpha(body)),
@@ -567,17 +592,6 @@ pub fn draw_frame(g: &Gfx, f: &Frame) {
     }
     if let Some(c) = &f.controls {
         draw_controls(&p, c);
-    }
-    if let Some((page, pages, at)) = f.page
-        && pages > 1
-    {
-        draw_page_dots(
-            &p,
-            at,
-            page,
-            pages,
-            f.controls.as_ref().map_or(1.0, |c| c.alpha),
-        );
     }
     // Draw from the outside in so emphasised centre tiles overlap their neighbours' shadows.
     let mut order: Vec<&TileVisual> = f.tiles.iter().collect();
@@ -616,14 +630,14 @@ pub fn draw_frame(g: &Gfx, f: &Frame) {
 /// the returned rect's centre. Nudged so the tilted pill stays inside `bounds`; the flag tells
 /// whether it still sits where its icon expects it.
 fn caption_rect(g: &Gfx, c: &CaptionVisual, bounds: &RectF) -> (RectF, bool) {
-    let nw = g.measure(&c.name, 13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+    let nw = g.measure(&c.name, 15.0, DWRITE_FONT_WEIGHT_SEMI_BOLD);
     let dw = if c.detail.is_empty() {
         0.0
     } else {
-        g.measure(&c.detail, 11.5, DWRITE_FONT_WEIGHT_NORMAL)
+        g.measure(&c.detail, 12.5, DWRITE_FONT_WEIGHT_NORMAL)
     };
     // Capped so it stays within the window margin reserved for it.
-    let w = (nw.max(dw) + 26.0).min(parts::CAPTION_MAX_W);
+    let w = (nw.max(dw) + 32.0).min(parts::CAPTION_MAX_W);
     let h = if c.detail.is_empty() {
         parts::CAPTION_H_SINGLE
     } else {
@@ -679,12 +693,12 @@ pub fn draw_caption(p: &Painter, c: &CaptionVisual, bounds: &RectF) {
     let name_r = if c.detail.is_empty() {
         r
     } else {
-        RectF::new(r.x, r.y + 4.0, r.w, 20.0)
+        RectF::new(r.x, r.y + 5.0, r.w, 21.0)
     };
     p.text(
         &c.name,
         &RectF::new(name_r.x + 12.0, name_r.y, name_r.w - 24.0, name_r.h),
-        13.0,
+        15.0,
         DWRITE_FONT_WEIGHT_SEMI_BOLD,
         TEXT.alpha(a),
         Align::Center,
@@ -692,8 +706,8 @@ pub fn draw_caption(p: &Painter, c: &CaptionVisual, bounds: &RectF) {
     if !c.detail.is_empty() {
         p.text(
             &c.detail,
-            &RectF::new(r.x + 12.0, r.y + 22.0, r.w - 24.0, 18.0),
-            11.5,
+            &RectF::new(r.x + 12.0, r.y + 25.0, r.w - 24.0, 19.0),
+            12.5,
             DWRITE_FONT_WEIGHT_NORMAL,
             TEXT_DIM.alpha(a),
             Align::Center,
@@ -841,12 +855,25 @@ pub fn draw_node(
         }
         None => p.stroke_circle(c, r - 0.5, WHITE.alpha((0.13 + 0.12 * hover) * alpha), 1.0),
     }
-    let pitch = 4.6 * scale;
+    let satellite = PointF::new(c.x + r * 0.67, c.y - r * 0.67);
+    p.stroke_circle(
+        c,
+        r * 0.95,
+        ACCENT.alpha((0.55 + hover * 0.4) * alpha),
+        1.35 * scale,
+    );
+    p.fill_circle(satellite, 4.8 * scale, INK.alpha(alpha));
+    p.fill_circle(satellite, 3.2 * scale, ACCENT.alpha(alpha));
+    let pitch = 5.2 * scale;
     for (dx, dy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
         p.fill_circle(
             PointF::new(c.x + dx * pitch, c.y + dy * pitch),
-            2.3 * scale,
-            Color::hex(0xFFFFFF, 0.95 * alpha),
+            3.1 * scale,
+            if dx > 0.0 && dy < 0.0 {
+                ACCENT.alpha(alpha)
+            } else {
+                TEXT.alpha(alpha)
+            },
         );
     }
     if drop > 0.0 {
@@ -856,7 +883,7 @@ pub fn draw_node(
 }
 
 pub fn tile_radius(size: f32) -> f32 {
-    size * 0.17
+    size * 0.245
 }
 
 pub fn draw_tile(p: &Painter, t: &TileVisual) {
@@ -872,18 +899,14 @@ pub fn draw_tile(p: &Painter, t: &TileVisual) {
     let o = t.opacity;
     let h = t.hover;
     // Emphasis takes the icon's own colour; grey icons keep the launcher's blue.
-    let accent = if h > 0.0 {
-        p.g.accent(t.id).unwrap_or(ACCENT)
-    } else {
-        ACCENT
-    };
+    let accent = p.g.accent(t.id).unwrap_or(ACCENT);
     p.tile_shadow(&r, o * (1.0 + 0.3 * h));
     if h > 0.0 {
         p.glow(t.center, s * 0.86, s * 0.86, accent.alpha(0.36 * h * o));
     }
     // Body: a real top-to-bottom gradient, lighter while emphasised.
     p.backdrop(&r, radius, o);
-    let body = o * p.thin(0.30);
+    let body = o * p.thin(0.12);
     match p.vertical(G_TILE, &[(0.0, TILE_TOP), (1.0, TILE_BOTTOM)], &r, body) {
         Some(b) => p.fill_rrect_with(&r, radius, &b),
         None => p.fill_rrect(&r, radius, TILE_TOP.alpha(body)),
@@ -900,10 +923,10 @@ pub fn draw_tile(p: &Painter, t: &TileVisual) {
     }
     // Inner glow: light falling in from the top edge.
     if let Some(b) = p.falloff(
-        PointF::new(t.center.x, r.y),
-        s * 0.8,
-        s * 0.62,
-        WHITE.alpha(0.085 * o),
+        PointF::new(t.center.x, r.y + s * 0.24),
+        s * 0.86,
+        s * 0.82,
+        accent.alpha((0.23 + h * 0.24) * o),
     ) {
         p.fill_rrect_with(&r, radius, &b);
     }
@@ -927,10 +950,23 @@ pub fn draw_tile(p: &Painter, t: &TileVisual) {
         );
     }
 
-    let (icon, icon_top) = if t.show_label {
-        (s * 0.54, r.y + s * 0.13)
+    // Large favorites and search hits get up to two lines. Keep their
+    // names visible even when several shortcuts share the same shell icon.
+    let mut font = (s * 0.14).clamp(11.0, 15.0);
+    if t.show_label && p.g.measure(t.label, font, DWRITE_FONT_WEIGHT_SEMI_BOLD) > s - 10.0 {
+        font = (s * 0.12).clamp(10.5, 13.0);
+    }
+    let (first, rest) = if t.show_label {
+        label_lines(p.g, t.label, s - 8.0, font, DWRITE_FONT_WEIGHT_SEMI_BOLD)
     } else {
-        (s * 0.64, r.y + s * 0.18)
+        ("", "")
+    };
+    let (icon, icon_top) = if !t.show_label {
+        (s * 0.71, r.y + s * 0.145)
+    } else if rest.is_empty() {
+        (s * 0.59, r.y + s * 0.10)
+    } else {
+        (s * 0.49, r.y + s * 0.075)
     };
     let icon_r = RectF::new(t.center.x - icon / 2.0, icon_top, icon, icon);
     let icon_o = if t.missing { 0.4 * o } else { o };
@@ -952,21 +988,29 @@ pub fn draw_tile(p: &Painter, t: &TileVisual) {
         );
     }
     if t.show_label {
-        let font = (s * 0.155).clamp(11.0, 17.0);
-        let label_r = RectF::new(
-            r.x + 5.0,
-            icon_r.bottom() + s * 0.02,
-            s - 10.0,
-            r.bottom() - icon_r.bottom() - s * 0.06,
-        );
-        p.text(
-            t.label,
-            &label_r,
-            font,
-            DWRITE_FONT_WEIGHT_SEMI_BOLD,
-            TEXT.alpha(o),
-            Align::Center,
-        );
+        let line_h = font * 1.17;
+        let y = if rest.is_empty() {
+            r.y + s * 0.815
+        } else {
+            r.y + s * 0.76 - line_h * 0.5
+        };
+        for (i, text) in [first, rest].into_iter().enumerate() {
+            if !text.is_empty() {
+                let area = RectF::centered(
+                    PointF::new(t.center.x, y + i as f32 * line_h),
+                    s - 8.0,
+                    line_h + 4.0,
+                );
+                p.text(
+                    text,
+                    &area,
+                    font,
+                    DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                    TEXT.alpha(o),
+                    Align::Center,
+                );
+            }
+        }
     }
     if t.missing {
         let b = PointF::new(r.right() - s * 0.14, r.y + s * 0.14);
@@ -983,24 +1027,47 @@ pub fn draw_tile(p: &Painter, t: &TileVisual) {
     p.reset();
 }
 
-/// Tab rects for the given labels (measured with the fonts used to draw them).
-pub fn tab_layout(g: &Gfx, parts: &ControlsParts, tabs: &[&str], active: usize) -> Vec<RectF> {
-    let widths: Vec<f32> = tabs
-        .iter()
-        .enumerate()
-        .map(|(i, t)| {
-            g.measure(
-                t,
-                TAB_FONT,
-                if i == active {
-                    DWRITE_FONT_WEIGHT_SEMI_BOLD
-                } else {
-                    DWRITE_FONT_WEIGHT_NORMAL
-                },
-            )
-        })
-        .collect();
-    parts::tab_rects(parts.tabs_row, &widths)
+fn tab_icon(label: &str) -> u16 {
+    match label {
+        "Frequent" => 0xE735,
+        "Recent" => 0xE81C,
+        "Apps" => 0xE71D,
+        "Games" => 0xE7FC,
+        _ => 0xE8B7,
+    }
+}
+
+/// Centre an icon and label as a unit. Omit the glyph before trimming a long label.
+fn action_label(p: &Painter, r: RectF, glyph: u16, text: &str, color: Color, size: f32) {
+    let width = p.g.measure(text, size, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+    let mut tr = RectF::new(r.x + 5.0, r.y, r.w - 10.0, r.h);
+    if width + 33.0 <= r.w {
+        let start = r.center().x - (width + 23.0) * 0.5;
+        p.glyph(glyph, PointF::new(start + 7.5, r.center().y), 15.0, color);
+        tr.x = start + 22.0;
+        tr.w = width + 2.0;
+    }
+    p.text(
+        text,
+        &tr,
+        size,
+        DWRITE_FONT_WEIGHT_SEMI_BOLD,
+        color,
+        Align::Center,
+    );
+}
+
+fn keycap(p: &Painter, r: RectF, text: &str, a: f32) {
+    p.fill_rrect(&r, 5.0, WHITE.alpha(0.06 * a));
+    p.stroke_rrect(&r.inflate(-0.5), 5.0, WHITE.alpha(0.13 * a), 1.0);
+    p.text(
+        text,
+        &r,
+        12.0,
+        DWRITE_FONT_WEIGHT_SEMI_BOLD,
+        TEXT_DIM.alpha(a),
+        Align::Center,
+    );
 }
 
 pub fn draw_controls(p: &Painter, c: &ControlsVisual) {
@@ -1009,199 +1076,285 @@ pub fn draw_controls(p: &Painter, c: &ControlsVisual) {
         return;
     }
     let parts = parts::controls_parts(c.block);
-    // While searching, the tabs give way to the result count: search covers every shortcut.
-    let tabs = if let Some(n) = c.search_results {
+    let row = parts.tabs_row;
+    panel_surface(p, &c.block, a);
+    if c.all_count == 0 {
+        action_label(
+            p,
+            row,
+            0xE896,
+            "Drop shortcuts on the Orbit button to get started",
+            ACCENT.alpha(a),
+            14.0,
+        );
+    } else if let Some(n) = c.search_results {
         let text = match n {
-            0 => "No matches in all shortcuts".to_string(),
-            1 => "1 result in all shortcuts".to_string(),
-            n => format!("{n} results in all shortcuts"),
+            0 => "No matches".to_owned(),
+            1 => "1 match".to_owned(),
+            _ => format!("{n} matches"),
         };
         p.text(
             &text,
-            &parts.tabs_row,
-            TAB_FONT * 0.9,
-            DWRITE_FONT_WEIGHT_NORMAL,
-            TEXT_DIM.alpha(a),
-            Align::Center,
+            &row.inflate(-8.0),
+            16.0,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            TEXT.alpha(a),
+            Align::Leading,
         );
-        Vec::new()
-    } else {
-        tab_layout(p.g, &parts, &c.tabs, c.active_tab)
-    };
-    // On glass the tab row gets a frosted strip of its own, so the labels stay readable
-    // over a bright desktop.
-    if p.glass.get() > 0.0
-        && let (Some(first), Some(last)) = (tabs.first(), tabs.last())
-    {
-        let strip = first.union(last).inflate(5.0);
-        p.backdrop(&strip, strip.h / 2.0, a);
-        p.fill_rrect(&strip, strip.h / 2.0, FIELD.alpha(0.55 * a * p.glass.get()));
-    }
-    for (i, (label, r)) in c.tabs.iter().zip(&tabs).enumerate() {
-        let active = i == c.active_tab;
-        let hot = c.hover_tab == Some(i) || c.focus_tab == Some(i);
-        if active {
-            p.fill_rrect(r, r.h / 2.0, Color::hex(0x10305F, 0.45 * a));
-            p.stroke_rrect(&r.inflate(-0.6), r.h / 2.0, ACCENT.alpha(0.8 * a), 1.2);
-        } else if hot {
-            p.fill_rrect(r, r.h / 2.0, Color::hex(0xFFFFFF, 0.06 * a));
-        }
-        if c.focus_tab == Some(i) && !active {
-            p.stroke_rrect(&r.inflate(-0.6), r.h / 2.0, ACCENT.alpha(0.6 * a), 1.0);
-        }
-        let weight = if active {
-            DWRITE_FONT_WEIGHT_SEMI_BOLD
+        if n > 0 {
+            let enter = RectF::new(row.right() - 100.0, row.y + 6.0, 50.0, 24.0);
+            keycap(p, enter, "Enter", a);
+            p.text(
+                "Open",
+                &RectF::new(enter.right() + 7.0, row.y, 42.0, row.h),
+                13.0,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                TEXT_DIM.alpha(a),
+                Align::Leading,
+            );
+            if n > 1 {
+                for (i, symbol) in [0xE74A, 0xE74B].into_iter().enumerate() {
+                    let center = PointF::new(enter.x - 119.0 + i as f32 * 28.0, row.center().y);
+                    p.fill_rrect(
+                        &RectF::centered(center, 24.0, 24.0),
+                        5.0,
+                        WHITE.alpha(0.08 * a),
+                    );
+                    p.glyph(symbol, center, 12.0, TEXT_DIM.alpha(a));
+                }
+                p.text(
+                    "Select",
+                    &RectF::new(enter.x - 71.0, row.y, 55.0, row.h),
+                    13.0,
+                    DWRITE_FONT_WEIGHT_NORMAL,
+                    TEXT_DIM.alpha(a),
+                    Align::Leading,
+                );
+            }
         } else {
-            DWRITE_FONT_WEIGHT_NORMAL
-        };
-        let col = if active || hot {
-            TEXT
-        } else {
-            Color::hex(0xFFFFFF, 0.80)
-        };
-        p.text(label, r, TAB_FONT, weight, col.alpha(a), Align::Center);
-        if let Some(next) = tabs.get(i + 1) {
-            let x = (r.right() + next.x) / 2.0;
-            let cy = r.center().y;
-            p.line(
-                PointF::new(x, cy - 9.0),
-                PointF::new(x, cy + 9.0),
-                Color::hex(0xFFFFFF, 0.26 * a),
-                1.0,
+            p.text(
+                "Try a shorter name or initials",
+                &row.inflate(-8.0),
+                13.5,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                TEXT_DIM.alpha(a),
+                Align::Trailing,
             );
         }
+    } else {
+        let layout = parts::tab_layout(row, c.tabs.len(), c.active_tab);
+        if let Some(arrows) = layout.arrows {
+            for (i, r) in arrows.iter().enumerate() {
+                if c.page_hover == Some(i) {
+                    p.fill_rrect(r, 8.0, WHITE.alpha(0.09 * a));
+                }
+                p.glyph([0xE76B, 0xE76C][i], r.center(), 13.0, TEXT.alpha(a));
+            }
+        }
+        for (i, r) in layout.tabs {
+            let label = c.tabs[i];
+            let active = i == c.active_tab;
+            if active {
+                p.fill_rrect(&r, 11.0, ACCENT.alpha(a));
+            } else if c.hover_tab == Some(i) {
+                p.fill_rrect(&r, 10.0, WHITE.alpha(0.09 * a));
+            }
+            if c.focus_tab == Some(i) {
+                p.stroke_rrect(&r.inflate(2.0), 12.0, TEXT.alpha(0.9 * a), 1.0);
+            }
+            let col = if active { INK } else { TEXT };
+            action_label(p, r, tab_icon(label), label, col.alpha(a), 14.0);
+        }
     }
-
     draw_search_field(
         p,
-        &parts.search,
+        parts.search,
         &c.search_text,
-        c.search_focused,
-        c.caret,
+        SearchState {
+            caret: c.caret,
+            focused: c.search_focused,
+            selection: c.selection,
+            clear_hover: c.clear_hover,
+        },
         a,
     );
 
-    // "All shortcuts · N" button
     let b = parts.all_button;
-    let hot = c.all_hover || c.all_focused;
-    p.fill_rrect(
-        &b,
-        b.h / 2.0,
-        if hot {
-            Color::hex(0x1A1E27, 0.75 * a)
-        } else {
-            FIELD.alpha(a)
-        },
-    );
-    let border = if c.all_focused {
-        ACCENT.alpha(0.75)
-    } else if c.all_hover {
-        Color::hex(0xFFFFFF, 0.3)
-    } else {
-        FIELD_BORDER
-    };
-    p.stroke_rrect(&b.inflate(-0.5), b.h / 2.0, border.alpha(a), 1.0);
-    let label = format!("All shortcuts · {}", c.all_count);
-    let tw = p.g.measure(&label, ALL_FONT, DWRITE_FONT_WEIGHT_NORMAL);
-    let content = 14.0 + 12.0 + tw + 14.0 + 7.0;
-    let x0 = b.center().x - content / 2.0;
-    let gc = PointF::new(x0 + 7.0, b.center().y);
-    for (dx, dy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
-        p.fill_circle(
-            PointF::new(gc.x + dx * 3.6, gc.y + dy * 3.6),
-            2.1,
-            TEXT.alpha(a),
-        );
+    if c.all_hover || c.all_focused {
+        p.fill_rrect(&b, 9.0, WHITE.alpha(0.08 * a));
     }
-    let tr = RectF::new(x0 + 26.0, b.y, tw + 2.0, b.h);
+    if c.all_focused {
+        p.stroke_rrect(&b, 9.0, ACCENT.alpha(a), 1.2);
+    }
+    let y = b.center().y;
+    p.glyph(0xECA5, PointF::new(b.x + 19.0, y), 16.0, ACCENT.alpha(a));
     p.text(
-        &label,
-        &tr,
-        ALL_FONT,
-        DWRITE_FONT_WEIGHT_NORMAL,
+        "All shortcuts",
+        &RectF::new(b.x + 36.0, b.y, 87.0, b.h),
+        14.0,
+        DWRITE_FONT_WEIGHT_SEMI_BOLD,
         TEXT.alpha(a),
         Align::Leading,
     );
-    let ch = PointF::new(tr.right() + 14.0, b.center().y);
-    let col = Color::hex(0xFFFFFF, 0.85 * a);
-    p.line(
-        PointF::new(ch.x - 2.5, ch.y - 5.0),
-        PointF::new(ch.x + 2.5, ch.y),
-        col,
-        1.6,
+    let count = c.all_count.to_string();
+    let w = (p.g.measure(&count, 12.5, DWRITE_FONT_WEIGHT_SEMI_BOLD) + 14.0).clamp(26.0, 50.0);
+    let number = RectF::new(b.x + 126.0, y - 10.0, w, 20.0);
+    p.fill_rrect(&number, 6.0, WHITE.alpha(0.085 * a));
+    p.text(
+        &count,
+        &number,
+        12.5,
+        DWRITE_FONT_WEIGHT_SEMI_BOLD,
+        TEXT.alpha(a),
+        Align::Center,
     );
-    p.line(
-        PointF::new(ch.x + 2.5, ch.y),
-        PointF::new(ch.x - 2.5, ch.y + 5.0),
-        col,
-        1.6,
+    p.glyph(
+        0xE76C,
+        PointF::new(number.right() + 13.0, y),
+        10.0,
+        TEXT_DIM.alpha(a),
+    );
+    if c.pages > 1 {
+        let arrows = parts.page_buttons();
+        for (i, r) in arrows.iter().enumerate() {
+            if c.arrow_hover == Some(i) {
+                p.fill_rrect(r, 8.0, WHITE.alpha(0.09 * a));
+            }
+            p.glyph([0xE76B, 0xE76C][i], r.center(), 11.0, TEXT.alpha(a));
+        }
+        let count_rect = RectF::new(arrows[0].right(), b.y, arrows[1].x - arrows[0].right(), b.h);
+        p.text(
+            &format!("{}/{}", c.page + 1, c.pages),
+            &count_rect,
+            12.5,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            TEXT_DIM.alpha(a),
+            Align::Center,
+        );
+    }
+    if c.settings_hover {
+        p.fill_rrect(&parts.settings, 9.0, WHITE.alpha(0.085 * a));
+    }
+    action_label(
+        p,
+        parts.settings,
+        0xE713,
+        "Settings",
+        if c.settings_hover { TEXT } else { TEXT_DIM }.alpha(a),
+        13.5,
     );
 }
 
-/// Rounded search field with magnifier, placeholder/text and a solid (non-blinking) caret.
-pub fn draw_search_field(
+/// Single-line editor shared by search and rename. Keep the caret visible
+/// by moving the text, not by drawing it at the end of a trimmed string.
+pub fn edit_text(
     p: &Painter,
-    s: &RectF,
+    r: RectF,
     text: &str,
-    focused: bool,
     caret: Option<usize>,
+    selection: Option<(usize, usize)>,
+    font: f32,
     a: f32,
 ) {
-    p.backdrop(s, s.h / 2.0, a);
-    p.fill_rrect(s, s.h / 2.0, FIELD.alpha(a * p.thin(0.15)));
-    let border = if focused {
-        ACCENT.alpha(0.75)
+    let measure = |n: usize| {
+        p.g.measure(
+            &text.chars().take(n).collect::<String>(),
+            font,
+            DWRITE_FONT_WEIGHT_NORMAL,
+        )
+    };
+    let cursor = caret.map_or(0.0, measure);
+    let x = r.x - (cursor + 3.0 - r.w).max(0.0);
+    let w = p.g.measure(text, font, DWRITE_FONT_WEIGHT_NORMAL).max(r.w) + 4.0;
+    p.clip(&r, || {
+        if caret.is_some()
+            && let Some((start, end)) = selection
+        {
+            let left = measure(start);
+            let area = RectF::new(x + left, r.center().y - 11.0, measure(end) - left, 22.0);
+            p.fill_rrect(&area, 2.0, ACCENT.alpha(0.28 * a));
+        }
+        p.text(
+            text,
+            &RectF::new(x, r.y, w, r.h),
+            font,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            TEXT.alpha(a),
+            Align::Leading,
+        );
+        if caret.is_some() {
+            let cx = x + cursor + 1.0;
+            p.line(
+                PointF::new(cx, r.center().y - 10.0),
+                PointF::new(cx, r.center().y + 10.0),
+                ACCENT.alpha(a),
+                1.5,
+            );
+        }
+    });
+}
+
+struct SearchState {
+    caret: Option<usize>,
+    focused: bool,
+    selection: Option<(usize, usize)>,
+    clear_hover: bool,
+}
+
+fn draw_search_field(p: &Painter, s: RectF, text: &str, state: SearchState, a: f32) {
+    p.fill_rrect(&s, 12.0, FIELD.alpha(a));
+    let border = if state.focused {
+        ACCENT.alpha(0.85)
     } else {
         FIELD_BORDER
     };
-    p.stroke_rrect(&s.inflate(-0.5), s.h / 2.0, border.alpha(a), 1.0);
-    let icon = Color::hex(0xFFFFFF, 0.85 * a);
-    let mc = PointF::new(s.x + s.h * 0.56, s.center().y - 1.5);
-    p.stroke_circle(mc, 7.0, icon, 1.7);
-    p.line(
-        PointF::new(mc.x + 5.2, mc.y + 5.2),
-        PointF::new(mc.x + 10.0, mc.y + 10.0),
-        icon,
-        1.9,
+    p.stroke_rrect(&s.inflate(-0.6), 12.0, border.alpha(a), 1.2);
+    p.glyph(
+        0xE721,
+        PointF::new(s.x + 22.0, s.center().y),
+        17.0,
+        if state.focused { ACCENT } else { TEXT_DIM }.alpha(a),
     );
-    let text_r = RectF::new(s.x + s.h * 1.04, s.y, s.w - s.h * 1.04 - 16.0, s.h);
+    let tr = RectF::new(s.x + 42.0, s.y, s.w - 84.0, s.h);
     if text.is_empty() {
         p.text(
-            "Search shortcuts…",
-            &text_r,
+            "Search shortcuts",
+            &RectF::new(tr.x + 3.0, tr.y, tr.w - 30.0, tr.h),
             SEARCH_FONT,
             DWRITE_FONT_WEIGHT_NORMAL,
             TEXT_DIM.alpha(a),
             Align::Leading,
         );
+        if s.w > 285.0 {
+            keycap(
+                p,
+                RectF::new(s.right() - 67.0, s.center().y - 12.0, 56.0, 24.0),
+                "Ctrl K",
+                a,
+            );
+        }
     } else {
-        p.text(
-            text,
-            &text_r,
-            SEARCH_FONT,
-            DWRITE_FONT_WEIGHT_NORMAL,
-            TEXT.alpha(a),
-            Align::Leading,
-        );
+        let clear = parts::clear_button(s);
+        if state.clear_hover {
+            p.fill_rrect(&clear.inflate(-3.0), 7.0, WHITE.alpha(0.12 * a));
+        }
+        p.glyph(0xE8BB, clear.center(), 12.0, TEXT.alpha(a));
     }
-    if focused && let Some(pos) = caret {
-        let before: String = text.chars().take(pos).collect();
-        let x = (text_r.x + p.g.measure(&before, SEARCH_FONT, DWRITE_FONT_WEIGHT_NORMAL))
-            .min(text_r.right());
-        let cy = s.center().y;
-        p.line(
-            PointF::new(x + 0.5, cy - 10.0),
-            PointF::new(x + 0.5, cy + 10.0),
-            TEXT.alpha(a),
-            1.2,
-        );
-    }
+    edit_text(
+        p,
+        tr,
+        text,
+        state.caret.filter(|_| state.focused),
+        state.selection,
+        SEARCH_FONT,
+        a,
+    );
 }
 
 #[derive(Debug, Clone)]
 pub struct GridVisual<'a> {
     pub layout: crate::layout::grid::GridLayout,
-    /// Aligned with `layout.cells`.
+    /// Just the visible portion of the collection.
     pub cells: Vec<GridCellVisual<'a>>,
     pub chips: Vec<&'a str>,
     pub chip_rects: Vec<RectF>,
@@ -1224,11 +1377,16 @@ pub struct GridVisual<'a> {
     pub search_text: String,
     pub search_focused: bool,
     pub caret: usize,
+    pub selection: Option<(usize, usize)>,
+    pub back_hover: bool,
+    pub clear_hover: bool,
+    pub total: usize,
     pub alpha: f32,
 }
 
 #[derive(Debug, Clone)]
 pub struct GridCellVisual<'a> {
+    pub rect: RectF,
     pub id: ItemId,
     pub label: &'a str,
     pub missing: bool,
@@ -1243,8 +1401,8 @@ pub fn panel_surface(p: &Painter, r: &RectF, a: f32) {
     p.surface(
         r,
         22.0,
-        Color::hex(0x1E222B, 0.91),
-        Color::hex(0x12151A, 0.91),
+        Color::hex(0x172233, 0.98),
+        Color::hex(0x0B101C, 0.99),
         a,
     );
 }
@@ -1255,10 +1413,82 @@ pub fn menu_surface(p: &Painter, r: &RectF) {
     p.surface(
         r,
         16.0,
-        Color::hex(0x21252E, 0.985),
-        Color::hex(0x16191F, 0.985),
+        Color::hex(0x172233, 1.0),
+        Color::hex(0x0B111C, 1.0),
         1.0,
     );
+}
+
+/// Split at the last word boundary that fits. DirectWrite handles any
+/// remaining overflow on line two (including long uninterrupted names).
+fn label_lines<'a>(
+    g: &Gfx,
+    label: &'a str,
+    width: f32,
+    font: f32,
+    weight: DWRITE_FONT_WEIGHT,
+) -> (&'a str, &'a str) {
+    let fits = |text: &str| g.measure(text, font, weight) <= width - 2.0;
+    if fits(label) {
+        return (label, "");
+    }
+    let mut breaks = label.match_indices(char::is_whitespace);
+    let Some((mut cut, _)) = breaks.next() else {
+        return (label, "");
+    };
+    for (i, _) in breaks {
+        if !fits(&label[..i]) {
+            break;
+        }
+        cut = i;
+    }
+    (&label[..cut], label[cut..].trim_start())
+}
+
+fn grid_cell(p: &Painter, cell: &GridCellVisual, r: RectF, alpha: f32) {
+    let a = alpha * cell.opacity;
+    let c = r.center();
+    if cell.highlight > 0.0 {
+        p.fill_rrect(&r, 14.0, ACCENT.alpha(0.12 * a));
+        p.stroke_rrect(&r.inflate(-0.75), 14.0, ACCENT.alpha(0.86 * a), 1.5);
+    }
+    let ic = PointF::new(c.x, r.y + 32.0);
+    let icon = RectF::centered(ic, 48.0, 48.0);
+    let col = p.g.accent(cell.id).unwrap_or(ACCENT);
+    p.glow(ic, 46.0, 34.0, col.alpha(0.14 * a));
+    if !p.bitmap(cell.id, &icon, if cell.missing { a * 0.4 } else { a }) {
+        p.fill_rrect(&icon, 12.0, col.alpha(0.16 * a));
+        p.text(
+            &cell.label.chars().take(1).collect::<String>(),
+            &icon,
+            23.0,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            TEXT.alpha(a),
+            Align::Center,
+        );
+    }
+    if cell.missing {
+        p.glyph(
+            0xE7BA,
+            PointF::new(icon.right(), icon.y + 5.0),
+            16.0,
+            AMBER.alpha(a),
+        );
+    }
+    let (first, rest) = label_lines(p.g, cell.label, r.w - 4.0, 13.0, DWRITE_FONT_WEIGHT_NORMAL);
+    for (i, line) in [first, rest].into_iter().enumerate() {
+        if !line.is_empty() {
+            let tr = RectF::new(r.x + 2.0, r.y + 58.0 + i as f32 * 16.0, r.w - 4.0, 18.0);
+            p.text(
+                line,
+                &tr,
+                13.0,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                TEXT.alpha(a),
+                Align::Center,
+            );
+        }
+    }
 }
 
 pub fn draw_grid(p: &Painter, g: &GridVisual) {
@@ -1267,119 +1497,126 @@ pub fn draw_grid(p: &Painter, g: &GridVisual) {
         return;
     }
     let l = &g.layout;
-    // Slight settle-in scale while appearing.
     let k = 0.97 + 0.03 * a;
     let c = l.panel.center();
-    p.set_local(Matrix3x2::scale_around(k, k, v2(c.x, c.y)));
+    let transform = Matrix3x2::scale_around(k, k, v2(c.x, c.y));
+    p.set_local(transform);
     panel_surface(p, &l.panel, a);
-    let (search_r, _) = parts::grid_header(l.panel);
+    let back = parts::grid_back(l.panel);
+    if g.back_hover {
+        p.fill_rrect(&back, 9.0, WHITE.alpha(0.1 * a));
+    }
+    p.glyph(0xE72B, back.center(), 17.0, TEXT.alpha(a));
+    if !l.compact {
+        let title = if g.editing {
+            "Organize shortcuts".to_owned()
+        } else if !g.search_text.is_empty() {
+            format!("Search results  ·  {}", l.count)
+        } else {
+            format!("All shortcuts  ·  {}", g.total)
+        };
+        let title_rect = RectF::new(
+            back.right() + 10.0,
+            back.y,
+            g.plus_rect.x - back.right() - 16.0,
+            back.h,
+        );
+        p.text(
+            &title,
+            &title_rect,
+            19.0,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            TEXT.alpha(a),
+            Align::Leading,
+        );
+    }
+    let (search_r, _) = parts::grid_header(l.panel, l.compact);
     draw_search_field(
         p,
-        &search_r,
+        search_r,
         &g.search_text,
-        g.search_focused,
-        Some(g.caret),
+        SearchState {
+            focused: g.search_focused,
+            caret: Some(g.caret),
+            selection: g.selection,
+            clear_hover: g.clear_hover,
+        },
         a,
     );
     for (i, (label, r)) in g.chips.iter().zip(&g.chip_rects).enumerate() {
         let active = i == g.active_chip;
-        if g.drop_chip == Some(i) {
-            // Drop target: solid accent so it reads clearly while an icon is held over it.
-            p.fill_rrect(&r.inflate(2.0), r.h / 2.0 + 2.0, ACCENT.alpha(0.9 * a));
-        } else if active {
-            p.fill_rrect(r, r.h / 2.0, Color::hex(0x10305F, 0.45 * a));
-            p.stroke_rrect(&r.inflate(-0.6), r.h / 2.0, ACCENT.alpha(0.8 * a), 1.2);
+        let drop = g.drop_chip == Some(i);
+        if drop || (active && !g.editing) {
+            p.fill_rrect(r, 9.0, ACCENT.alpha(a));
         } else {
-            let fill = if g.hover_chip == Some(i) { 0.10 } else { 0.05 };
-            p.fill_rrect(r, r.h / 2.0, Color::hex(0xFFFFFF, fill * a));
+            let fill = if g.hover_chip == Some(i) { 0.14 } else { 0.065 };
+            p.fill_rrect(r, 9.0, WHITE.alpha(fill * a));
+            if g.editing && i > 0 {
+                p.stroke_rrect(&r.inflate(-0.5), 9.0, ACCENT.alpha(0.5 * a), 1.0);
+            }
         }
-        let col = if active {
-            TEXT
+        let col = if drop || (active && !g.editing) {
+            INK
         } else {
-            Color::hex(0xFFFFFF, 0.8)
+            TEXT
         };
         p.text(
             label,
-            r,
+            &r.inflate(-4.0),
             TAB_FONT * 0.9,
-            if active {
-                DWRITE_FONT_WEIGHT_SEMI_BOLD
-            } else {
-                DWRITE_FONT_WEIGHT_NORMAL
-            },
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
             col.alpha(a),
             Align::Center,
         );
     }
-    // + chip: a round button with a plus sign.
     let pr = g.plus_rect;
     let fill = if g.plus_hover || g.drop_plus {
-        0.14
+        0.16
     } else {
-        0.06
+        0.075
     };
-    p.fill_rrect(&pr, pr.h / 2.0, Color::hex(0xFFFFFF, fill * a));
+    p.fill_rrect(&pr, 9.0, WHITE.alpha(fill * a));
     if g.drop_plus {
-        p.stroke_rrect(&pr.inflate(2.0), pr.h / 2.0 + 2.0, ACCENT.alpha(a), 2.0);
+        p.stroke_rrect(&pr, 9.0, ACCENT.alpha(a), 2.0);
     }
-    let pc = pr.center();
-    let plus_col = Color::hex(0xFFFFFF, 0.85 * a);
-    p.line(
-        PointF::new(pc.x - 6.0, pc.y),
-        PointF::new(pc.x + 6.0, pc.y),
-        plus_col,
-        1.6,
-    );
-    p.line(
-        PointF::new(pc.x, pc.y - 6.0),
-        PointF::new(pc.x, pc.y + 6.0),
-        plus_col,
-        1.6,
-    );
+    if pr.w > pr.h {
+        action_label(p, pr, 0xE710, "New group", TEXT.alpha(a), 13.5);
+    } else {
+        p.glyph(0xE710, pr.center(), 15.0, TEXT.alpha(a));
+    }
     if let Some(dr) = g.done_rect {
-        if g.editing {
-            let fa = if g.done_hover { 1.0 } else { 0.85 };
-            p.fill_rrect(&dr, dr.h / 2.0, ACCENT.alpha(fa * a));
+        let fill = if g.editing {
+            ACCENT
         } else {
-            let fill = if g.done_hover { 0.14 } else { 0.06 };
-            p.fill_rrect(&dr, dr.h / 2.0, Color::hex(0xFFFFFF, fill * a));
-            p.stroke_rrect(
-                &dr.inflate(-0.5),
-                dr.h / 2.0,
-                Color::hex(0xFFFFFF, 0.14 * a),
-                1.0,
-            );
+            WHITE.alpha(if g.done_hover { 0.16 } else { 0.075 })
+        };
+        p.fill_rrect(&dr, 9.0, fill.alpha(a));
+        if g.editing {
+            action_label(p, dr, 0xE73E, "Done", INK.alpha(a), 13.5);
+        } else {
+            action_label(p, dr, 0xE70F, "Organize", TEXT.alpha(a), 13.5);
         }
-        p.text(
-            if g.editing { "Done" } else { "Organize" },
-            &dr,
-            TAB_FONT * 0.9,
-            DWRITE_FONT_WEIGHT_SEMI_BOLD,
-            TEXT.alpha(a),
-            Align::Center,
-        );
     }
     let vp = l.viewport;
-    p.clip(&vp.inflate(6.0), || {
-        for (cell, r) in g.cells.iter().zip(&l.cells) {
-            if r.bottom() < vp.y - 10.0 || r.y > vp.bottom() + 10.0 {
-                continue;
+    p.line(
+        PointF::new(vp.x, vp.y - 11.0),
+        PointF::new(vp.right(), vp.y - 11.0),
+        WHITE.alpha(0.10 * a),
+        1.0,
+    );
+    p.clip(&vp.inflate(3.0), || {
+        for cell in &g.cells {
+            let r = &cell.rect;
+            if cell.rotation_deg != 0.0 {
+                p.set_local(
+                    Matrix3x2::rotation_around(cell.rotation_deg, v2(r.center().x, r.center().y))
+                        * transform,
+                );
             }
-            let t = TileVisual {
-                id: cell.id,
-                center: r.center(),
-                size: r.w,
-                rotation_deg: cell.rotation_deg,
-                scale: 1.0,
-                opacity: a * cell.opacity,
-                hover: cell.highlight,
-                pop: cell.highlight,
-                label: cell.label,
-                show_label: true,
-                missing: cell.missing,
-            };
-            draw_tile(p, &t);
-            p.set_local(Matrix3x2::scale_around(k, k, v2(c.x, c.y)));
+            grid_cell(p, cell, *r, a);
+            if cell.rotation_deg != 0.0 {
+                p.set_local(transform);
+            }
         }
     });
     if let Some((id, label, missing, pos)) = g.drag {
@@ -1410,14 +1647,22 @@ pub fn draw_grid(p: &Painter, g: &GridVisual) {
                 &pill,
                 12.5,
                 DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                TEXT.alpha(a),
+                INK.alpha(a),
                 Align::Center,
             );
         }
     }
-    if g.cells.is_empty() {
+    if l.count == 0 {
         p.text(
-            "No shortcuts match",
+            if g.total == 0 {
+                "Drop shortcuts on the Orbit button to add them"
+            } else if !g.search_text.is_empty() {
+                "No matches. Try a shorter name or another group."
+            } else if g.active_chip == 1 {
+                "Every shortcut has a group"
+            } else {
+                "No shortcuts here yet. Use Organize to move some in."
+            },
             &vp,
             SEARCH_FONT,
             DWRITE_FONT_WEIGHT_NORMAL,
@@ -1462,7 +1707,20 @@ pub fn draw_menu(p: &Painter, m: &MenuVisual) {
         } else {
             TEXT
         };
-        let tr = RectF::new(row.rect.x + 12.0, row.rect.y, row.rect.w - 40.0, row.rect.h);
+        let glyph_color = if row.danger {
+            col
+        } else if row.hover {
+            ACCENT
+        } else {
+            TEXT_DIM
+        };
+        p.glyph(
+            row.glyph,
+            PointF::new(row.rect.x + 21.0, row.rect.center().y),
+            15.0,
+            glyph_color,
+        );
+        let tr = RectF::new(row.rect.x + 42.0, row.rect.y, row.rect.w - 69.0, row.rect.h);
         p.text(
             &row.label,
             &tr,
@@ -1519,32 +1777,7 @@ pub fn draw_popover(p: &Painter, v: &PopoverVisual) {
     p.fill_rrect(&f, 10.0, FIELD);
     p.stroke_rrect(&f.inflate(-0.5), 10.0, ACCENT.alpha(0.75), 1.0);
     let tr = RectF::new(f.x + 12.0, f.y, f.w - 24.0, f.h);
-    let x_at = |n: usize| {
-        tr.x + p.g.measure(
-            &v.text.chars().take(n).collect::<String>(),
-            SEARCH_FONT,
-            DWRITE_FONT_WEIGHT_NORMAL,
-        )
-    };
-    if let Some((a, b)) = v.selection {
-        let sel = RectF::new(x_at(a), f.y + 8.0, (x_at(b) - x_at(a)).max(1.0), f.h - 16.0);
-        p.fill_rrect(&sel, 3.0, ACCENT.alpha(0.40));
-    }
-    p.text(
-        &v.text,
-        &tr,
-        SEARCH_FONT,
-        DWRITE_FONT_WEIGHT_NORMAL,
-        TEXT,
-        Align::Leading,
-    );
-    let cx = x_at(v.caret).min(tr.right());
-    p.line(
-        PointF::new(cx + 0.5, f.center().y - 10.0),
-        PointF::new(cx + 0.5, f.center().y + 10.0),
-        TEXT,
-        1.2,
-    );
+    edit_text(p, tr, &v.text, Some(v.caret), v.selection, SEARCH_FONT, 1.0);
     let (save, cancel) = v.buttons;
     p.text(
         "Enter · Esc",
@@ -1575,7 +1808,7 @@ pub fn draw_popover(p: &Painter, v: &PopoverVisual) {
         &save,
         13.0,
         DWRITE_FONT_WEIGHT_SEMI_BOLD,
-        TEXT,
+        INK,
         Align::Center,
     );
 }
@@ -1591,8 +1824,8 @@ pub fn draw_toast(p: &Painter, t: &ToastVisual) {
     p.surface(
         &r,
         r.h / 2.0,
-        Color::hex(0x222630, 0.95),
-        Color::hex(0x15181E, 0.95),
+        Color::hex(0x202C3D, 0.97),
+        Color::hex(0x101724, 0.98),
         a,
     );
     let mut x = r.x + 16.0;
@@ -1629,31 +1862,6 @@ pub fn draw_toast(p: &Painter, t: &ToastVisual) {
             Align::Center,
         );
     }
-}
-
-/// Page indicator: the current page is a wider pill; with "1 / 2" text so more pages are obvious.
-pub fn draw_page_dots(p: &Painter, at: PointF, page: usize, pages: usize, alpha: f32) {
-    let pitch = 16.0;
-    let x0 = at.x - pitch * (pages - 1) as f32 / 2.0;
-    for i in 0..pages {
-        let c = PointF::new(x0 + pitch * i as f32, at.y);
-        if i == page {
-            let pill = RectF::centered(c, 14.0, 7.0);
-            p.fill_rrect(&pill, 3.5, Color::hex(0xFFFFFF, 0.9 * alpha));
-        } else {
-            p.fill_circle(c, 3.5, Color::hex(0xFFFFFF, 0.32 * alpha));
-        }
-    }
-    let label = format!("{} / {}", page + 1, pages);
-    let right = x0 + pitch * (pages - 1) as f32 + 14.0;
-    p.text(
-        &label,
-        &RectF::new(right, at.y - 9.0, 60.0, 18.0),
-        11.5,
-        DWRITE_FONT_WEIGHT_NORMAL,
-        TEXT_DIM.alpha(alpha),
-        Align::Leading,
-    );
 }
 
 #[cfg(test)]

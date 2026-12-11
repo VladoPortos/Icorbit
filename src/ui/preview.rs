@@ -217,7 +217,9 @@ fn settings_png(
     {
         view.set_tab(i);
     }
-    let h = view.max_content_height().min(900.0);
+    let h = view
+        .max_content_height()
+        .min(crate::ui::settings_view::MAX_HEIGHT);
     let size = (WIDTH, h);
     let settings = coll.settings.clone();
     gfx.render_to_png((WIDTH * k) as u32, (h * k) as u32, 96.0 * k, out, |g| {
@@ -229,7 +231,7 @@ pub fn run(args: &PreviewArgs) -> anyhow::Result<()> {
     let (w, h) = args.size;
     let k = args.scale.max(0.5);
     let mut gfx = Gfx::new().context("graphics init")?;
-    let links = demo_links(args.count.max(1));
+    let links = demo_links(args.count);
     let mut coll = Collection::default();
     for (i, lnk) in links.iter().enumerate() {
         let id = ItemId(i as u64 + 1);
@@ -360,12 +362,28 @@ pub fn run(args: &PreviewArgs) -> anyhow::Result<()> {
             }
             scene.tick(t + 1000.0);
         }
+        Some("recent") => {
+            scene.on_key(
+                crate::ui::scene::Key::Letter('R'),
+                crate::ui::scene::Mods {
+                    ctrl: true,
+                    ..Default::default()
+                },
+                t,
+                &coll,
+            );
+            scene.tick(t + 1000.0);
+        }
         Some("grid") => {
             scene.show_grid(t, &coll);
             scene.tick(t + 1000.0);
         }
         Some(v @ ("menu" | "rename" | "category")) => {
-            let id = scene.visible_ids()[1];
+            let ids = scene.visible_ids();
+            let id = *ids
+                .get(1)
+                .or_else(|| ids.first())
+                .context("menu preview requires a shortcut")?;
             let at = scene.tile_center(id, t).unwrap_or(node);
             scene.open_menu(id, at, &coll);
             let m = crate::ui::scene::Mods::default();

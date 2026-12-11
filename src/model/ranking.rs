@@ -78,6 +78,17 @@ pub fn category_items(c: &Collection, g: &GroupId) -> Vec<ItemId> {
     ranked(c.items.iter().filter(|i| i.group.as_ref() == Some(g)))
 }
 
+/// Last launch first, independent of pinning and the frozen Frequent order.
+pub fn recent(c: &Collection) -> Vec<ItemId> {
+    let mut items: Vec<_> = c
+        .items
+        .iter()
+        .filter(|item| item.usage.last_used.is_some() && item.usage.count > 0)
+        .collect();
+    items.sort_by_key(|item| (std::cmp::Reverse(item.usage.last_used), item.added_seq));
+    items.into_iter().map(|item| item.id).collect()
+}
+
 pub fn all_items(c: &Collection) -> Vec<ItemId> {
     ranked(c.items.iter())
 }
@@ -133,6 +144,24 @@ mod tests {
 
     fn ids(v: &[u64]) -> Vec<ItemId> {
         v.iter().map(|&i| ItemId(i)).collect()
+    }
+
+    #[test]
+    fn recent_ignores_pins_and_never_used_items() {
+        let mut c = Collection {
+            items: vec![
+                item(1, 21, Some(10)),
+                item(2, 1, Some(12)),
+                item(3, 0, None),
+                item(4, 8, Some(12)),
+            ],
+            ..Default::default()
+        };
+        c.items[0].pinned_slot = Some(0);
+        set_freeze(&mut c, true);
+        assert_eq!(recent(&c), [ItemId(2), ItemId(4), ItemId(1)]);
+        reset_usage(&mut c);
+        assert!(recent(&c).is_empty());
     }
 
     #[test]

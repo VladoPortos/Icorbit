@@ -4,63 +4,84 @@
 use crate::layout::{PointF, RectF};
 
 pub const TABS_H: f32 = 36.0;
-pub const TAB_PAD: f32 = 20.0;
-pub const TAB_SEP_GAP: f32 = 14.0;
-pub const SEARCH_W: f32 = 434.0;
-pub const SEARCH_H: f32 = 46.0;
-pub const ALL_W: f32 = 236.0;
-pub const ALL_H: f32 = 40.0;
-const GAP_TABS_SEARCH: f32 = 16.0;
-const GAP_SEARCH_ALL: f32 = 12.0;
+pub const SEARCH_H: f32 = 44.0;
+pub const VISIBLE_TABS: usize = 5;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ControlsParts {
     pub tabs_row: RectF,
     pub search: RectF,
     pub all_button: RectF,
+    pub settings: RectF,
+}
+
+impl ControlsParts {
+    pub fn page_buttons(&self) -> [RectF; 2] {
+        let cy = self.settings.center().y;
+        [self.all_button.right() + 15.0, self.settings.x - 15.0]
+            .map(|x| RectF::centered(PointF::new(x, cy), 28.0, 32.0))
+    }
 }
 
 pub fn controls_parts(block: RectF) -> ControlsParts {
-    let cx = block.center().x;
-    let tabs_row = RectF::new(block.x, block.y, block.w, TABS_H);
-    let search = RectF::new(
-        cx - SEARCH_W / 2.0,
-        tabs_row.bottom() + GAP_TABS_SEARCH,
-        SEARCH_W,
-        SEARCH_H,
-    );
-    let all_button = RectF::new(
-        cx - ALL_W / 2.0,
-        search.bottom() + GAP_SEARCH_ALL,
-        ALL_W,
-        ALL_H,
-    );
+    let x = block.x + 12.0;
+    let w = block.w - 24.0;
+    let tabs_row = RectF::new(x, block.y + 12.0, w, TABS_H);
+    let search = RectF::new(x, tabs_row.bottom() + 10.0, w, SEARCH_H);
+    let y = search.bottom() + 5.0;
+    let settings = RectF::new(search.right() - 108.0, y, 108.0, 36.0);
+    let all_button = RectF::new(x, y, 196.0, settings.h);
     ControlsParts {
         tabs_row,
         search,
         all_button,
+        settings,
     }
 }
 
-/// Tab pills for the given text widths, centred in `row`. Padding shrinks if the row is narrow.
-pub fn tab_rects(row: RectF, text_widths: &[f32]) -> Vec<RectF> {
-    let n = text_widths.len();
-    if n == 0 {
-        return Vec::new();
-    }
-    let text: f32 = text_widths.iter().sum();
-    let gaps = TAB_SEP_GAP * (n - 1) as f32;
-    let pad = ((row.w - text - gaps) / (2 * n) as f32).clamp(4.0, TAB_PAD);
-    let total = text + gaps + 2.0 * pad * n as f32;
-    let mut x = row.center().x - total / 2.0;
-    text_widths
-        .iter()
-        .map(|w| {
-            let r = RectF::new(x, row.y, w + 2.0 * pad, row.h);
-            x += r.w + TAB_SEP_GAP;
-            r
+/// One page of groups. Keep button positions stable as the active label changes.
+pub struct TabLayout {
+    pub tabs: Vec<(usize, RectF)>,
+    pub arrows: Option<[RectF; 2]>,
+}
+
+pub fn tab_layout(row: RectF, count: usize, active: usize) -> TabLayout {
+    let arrows = (count > VISIBLE_TABS).then(|| {
+        [
+            RectF::new(row.x, row.y, 26.0, row.h),
+            RectF::new(row.right() - 26.0, row.y, 26.0, row.h),
+        ]
+    });
+    let inset = if arrows.is_some() { 30.0 } else { 0.0 };
+    let first = active.min(count.saturating_sub(1)) / VISIBLE_TABS * VISIBLE_TABS;
+    let n = (count - first).min(VISIBLE_TABS);
+    let pitch = (row.w - 2.0 * inset + 4.0) / n.max(1) as f32;
+    let tabs = (0..n)
+        .map(|i| {
+            (
+                first + i,
+                RectF::new(row.x + inset + pitch * i as f32, row.y, pitch - 4.0, row.h),
+            )
         })
-        .collect()
+        .collect();
+    TabLayout { tabs, arrows }
+}
+
+pub fn clear_button(search: RectF) -> RectF {
+    RectF::centered(
+        PointF::new(search.right() - 22.0, search.center().y),
+        34.0,
+        34.0,
+    )
+}
+
+pub fn grid_back(panel: RectF) -> RectF {
+    RectF::new(
+        panel.x + crate::layout::grid::PAD,
+        panel.y + 14.0,
+        34.0,
+        34.0,
+    )
 }
 
 pub const CHIP_PAD: f32 = 14.0;
@@ -73,7 +94,7 @@ pub fn chip_rects(row: RectF, text_widths: &[f32]) -> Vec<RectF> {
     let (mut x, mut y) = (row.x, row.y);
     let mut out: Vec<RectF> = Vec::with_capacity(text_widths.len());
     for w in text_widths {
-        let mut r = RectF::new(x, y, w + 2.0 * CHIP_PAD, row.h);
+        let mut r = RectF::new(x, y, (w + 2.0 * CHIP_PAD).min(row.w), row.h);
         if r.right() > row.right() + 0.01 && x > row.x {
             y += crate::layout::grid::CHIP_ROW;
             r = RectF::new(row.x, y, r.w, row.h);
@@ -92,9 +113,14 @@ pub fn chip_row_count(row: RectF, text_widths: &[f32]) -> usize {
 }
 
 /// Header of the All-shortcuts panel: search field and chip row.
-pub fn grid_header(panel: RectF) -> (RectF, RectF) {
-    use crate::layout::grid::PAD;
-    let search = RectF::new(panel.x + PAD, panel.y + PAD, panel.w - 2.0 * PAD, 40.0);
+pub fn grid_header(panel: RectF, compact: bool) -> (RectF, RectF) {
+    use crate::layout::grid::{COMPACT_SAVING, PAD};
+    let mut search = RectF::new(panel.x + PAD, panel.y + 60.0, panel.w - 2.0 * PAD, SEARCH_H);
+    if compact {
+        search.x += 44.0;
+        search.w -= 200.0;
+        search.y -= COMPACT_SAVING;
+    }
     let chips = RectF::new(
         panel.x + PAD,
         search.bottom() + 12.0,
@@ -107,7 +133,7 @@ pub fn grid_header(panel: RectF) -> (RectF, RectF) {
 /// Widest a hover caption pill gets; longer names are ellipsised.
 pub const CAPTION_MAX_W: f32 = 300.0;
 /// Caption pill height with and without the detail line.
-pub const CAPTION_H: f32 = 44.0;
+pub const CAPTION_H: f32 = 50.0;
 pub const CAPTION_H_SINGLE: f32 = 28.0;
 /// Gap between an icon's edge and its caption.
 pub const CAPTION_GAP: f32 = 13.0;
@@ -210,40 +236,34 @@ mod tests {
     #[test]
     fn grid_header_fits_in_header_band() {
         let panel = RectF::new(0.0, 0.0, 560.0, 500.0);
-        let (s, c) = grid_header(panel);
+        let (s, c) = grid_header(panel, false);
         assert!(c.bottom() <= crate::layout::grid::HEADER);
         assert!(s.bottom() < c.y);
     }
 
     #[test]
-    fn controls_parts_stack_inside_block_centered() {
+    fn control_hit_targets_fit_and_do_not_overlap() {
         let block = RectF::new(740.0, 580.0, 440.0, 150.0);
         let p = controls_parts(block);
-        for r in [p.tabs_row, p.search, p.all_button] {
-            assert!(block.contains_rect(&r), "{r:?}");
-            assert!((r.center().x - block.center().x).abs() < 0.01);
+        let areas = [p.tabs_row, p.search, p.all_button, p.settings];
+        for (i, r) in areas.iter().enumerate() {
+            assert!(block.contains_rect(r));
+            assert!(areas[..i].iter().all(|a| !a.intersects(r)));
         }
-        assert!(p.tabs_row.bottom() <= p.search.y && p.search.bottom() <= p.all_button.y);
-        assert_eq!((p.search.w, p.search.h), (SEARCH_W, SEARCH_H));
+        assert!(p.search.contains_rect(&clear_button(p.search)));
     }
 
     #[test]
-    fn tab_rects_centered_and_ordered() {
-        let row = RectF::new(0.0, 0.0, 440.0, 36.0);
-        let r = tab_rects(row, &[70.0, 50.0, 52.0, 36.0]);
-        assert_eq!(r.len(), 4);
-        for w in r.windows(2) {
-            assert!(w[0].right() + TAB_SEP_GAP - 0.01 <= w[1].x);
+    fn long_tab_lists_page_with_the_selection() {
+        let row = RectF::new(0.0, 0.0, 416.0, 36.0);
+        for i in 0..17 {
+            let layout = tab_layout(row, 17, i);
+            let arrows = layout.arrows.unwrap();
+            assert!(layout.tabs.iter().any(|(k, _)| *k == i));
+            for (_, r) in layout.tabs {
+                assert!(row.contains_rect(&r));
+                assert!(arrows.iter().all(|a| !a.intersects(&r)));
+            }
         }
-        let mid = (r[0].x + r[3].right()) / 2.0;
-        assert!((mid - row.center().x).abs() < 0.01);
-        assert!((r[0].w - (70.0 + 2.0 * TAB_PAD)).abs() < 0.01);
-    }
-
-    #[test]
-    fn tab_rects_shrink_padding_when_too_wide() {
-        let row = RectF::new(0.0, 0.0, 300.0, 36.0);
-        let r = tab_rects(row, &[80.0, 80.0, 80.0]);
-        assert!(r[0].x >= row.x - 0.01 && r[2].right() <= row.right() + 0.01);
     }
 }

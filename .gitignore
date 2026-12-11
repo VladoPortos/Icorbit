@@ -1,5 +1,7 @@
 # Build output
 /target
+# Local captures and demo profile (contains machine-specific paths)
+/review/
 
 # Local tooling / agent working files (not part of the project)
 /.superpowers/

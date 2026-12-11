@@ -26,11 +26,12 @@ Orbit is written in Rust and draws itself with Direct2D and DirectComposition. I
   thing twice is detected, including a second shortcut to the same program.
 - **Groups.** Games, Apps and Files are created automatically (Store apps included), and you can
   add your own. The fan has a tab per group.
-- **All shortcuts panel.** A grid of everything, with search and group chips. "Unsorted" lists what
+- **All shortcuts panel.** A scrolling grid with two-line labels, search and group filters. "Unsorted" lists what
   still needs a group. **Organize** (or a long press) makes the icons jiggle so you can drag them
   onto a group.
-- **Search everything.** Start typing and Orbit searches every shortcut, not just the current tab;
-  press Enter to launch the best match.
+- **Search everything.** Type a name or initials such as `vsc` for Visual Studio Code. Orbit searches across groups and prioritizes exact names.
+  Press Enter to launch the selected match.
+- **Recent.** Reopen a shortcut by last launch time with Ctrl+R. The tab appears after your first launch through Orbit. Resetting usage clears Recent too.
 - **Per-item actions.** Rename, change icon, move to a group, pin to Frequent, open file location,
   **restore to desktop**, and remove (with **Undo**).
 - **Shortcut repair.** Settings → Data → Check shortcuts lists missing destinations and
@@ -51,7 +52,7 @@ Orbit is written in Rust and draws itself with Direct2D and DirectComposition. I
 | | |
 |---|---|
 | ![Search](docs/screenshots/search.jpg) **Search** covers every shortcut | ![All shortcuts](docs/screenshots/all-shortcuts.jpg) **All shortcuts** with group chips |
-| ![Organize](docs/screenshots/organize.jpg) **Organize**: drag icons onto a group | ![Drop toast](docs/screenshots/drop-toast.jpg) **Drop** shortcuts on the node to add them |
+| ![Organize](docs/screenshots/organize.jpg) **Organize** lets you drag icons onto a group | ![Drop toast](docs/screenshots/drop-toast.jpg) **Drop** shortcuts on the node to add them |
 | ![Item menu](docs/screenshots/item-menu.jpg) **Right-click a tile** | ![Node menu](docs/screenshots/node-menu.jpg) **Right-click the node** |
 | ![Settings](docs/screenshots/settings-general.jpg) **Settings** | ![Usage](docs/screenshots/settings-usage.jpg) **Usage** leaderboard |
 
@@ -103,8 +104,11 @@ spot per monitor. Turn on **Settings → Desktop → Launch at sign-in** to star
 | Open / close | Click the node, or press the global shortcut (default **Ctrl+Alt+Space**) |
 | Add shortcuts | Drag them from the desktop or Explorer onto the node |
 | Launch | Click a tile, or type and press **Enter** |
+| Select the search query | **Ctrl+K** |
+| Browse by last launch | **Ctrl+R** in the fan |
+| Choose a search match | **Up** / **Down**, then **Enter** |
 | Switch group | Click a tab, **Tab** / **Shift+Tab**, or **Ctrl+1…9** |
-| More items | Mouse wheel or **PageUp/PageDown** pages through the fan |
+| More items | Click the page arrows, scroll, or use **PageUp/PageDown** |
 | Item options | Right-click a tile (or the **Menu** key) |
 | Launcher options | Right-click the node |
 | Sort into groups | **All shortcuts → Organize**, then drag icons onto a chip |
@@ -140,7 +144,7 @@ orbit.exe --preview out.png [--count N] [--view VIEW] [--size WxH] [--scale S]
           [--node-rel x,y] [--dir up|down|left|right] [--bg image.png]
 ```
 
-`VIEW` is one of `fan` (default), `grid`, `edit`, `search=<text>`, `menu`, `rename`, `category`,
+`VIEW` is one of `fan` (default), `recent`, `grid`, `edit`, `search=<text>`, `menu`, `rename`, `category`,
 `nodemenu`, `toast`, `idle`, or `settings=<general|desktop|groups|usage|data>[:focus]`.
 
 `--preview` renders a screen to a PNG without touching the desktop. It is how the screenshots
@@ -165,9 +169,9 @@ src/
   model/           pure data + rules (no Win32), fully unit-tested
     item.rs          Item, Target (shortcut / URL / path), groups
     store.rs         load/save (atomic, .bak), add/dedupe, groups, undo, import/export, migration
-    ranking.rs       Frequent order, pinning, freeze
+    ranking.rs       Frequent and Recent, pinning, freeze
     classify.rs      automatic Games / Apps / Files assignment
-    search.rs        fuzzy-ish name search
+    search.rs        exact names, word initials and fuzzy search
     dedupe.rs        "is this the same target?" key
     health.rs        Check shortcuts: missing copies and destinations, restore and locate
     settings.rs      all preferences and their defaults

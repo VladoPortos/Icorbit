@@ -64,8 +64,6 @@ use crate::ui::scene::{
 use crate::ui::settings_draw;
 use crate::ui::settings_view::{self, EditKey, SettingsAction, SettingsView};
 
-/// Tallest the settings window gets (DIP).
-const SETTINGS_MAX_H: f32 = 760.0;
 pub const WM_APP_WORKER: u32 = WM_APP + 1;
 pub const WM_APP_SHOW: u32 = WM_APP + 2;
 pub const WM_APP_DRAG: u32 = WM_APP + 3;
@@ -1711,11 +1709,11 @@ impl App {
         let view_h = SettingsView::new(&self.store.collection).max_content_height();
         // Tall pages (the usage leaderboard) scroll rather than making a huge window.
         let h = view_h
-            .min(SETTINGS_MAX_H)
+            .min(settings_view::MAX_HEIGHT)
             .min(m.work.h / s - 80.0)
             .max(320.0);
         (
-            (settings_view::WIDTH * s).round() as i32,
+            (settings_view::WIDTH * s).min(m.work.w - 32.0).round() as i32,
             (h * s).round() as i32,
         )
     }
@@ -1745,6 +1743,7 @@ impl App {
                     let _ = SetForegroundWindow(win.hwnd);
                 }
                 let mut view = SettingsView::new(&self.store.collection);
+                view.width = client.0 as f32 / m.scale();
                 if !self.hotkey_ok {
                     view.hotkey_error = Some("In use by another app · click it to change".into());
                 }
@@ -1780,6 +1779,7 @@ impl App {
         let k = s.dpi as f32 / 96.0;
         let (w, h) = s.win.size();
         let size = (w as f32 / k, h as f32 / k);
+        s.view.width = size.0;
         s.view.clamp_scroll(size.1);
         let settings = &self.store.collection.settings;
         let view = &s.view;

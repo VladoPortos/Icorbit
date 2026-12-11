@@ -2,19 +2,30 @@
 
 use super::item::{Item, ItemId};
 
-/// Match quality: prefix 6, word start 4, substring 2, subsequence 1 (scaled ×2 to stay integral).
+/// A literal name wins over a popular prefix. Word initials such as "vsc"
+/// outrank an incidental substring or a loose subsequence.
 fn score(name: &str, q: &str) -> Option<u8> {
+    if name == q {
+        return Some(7);
+    }
     if name.starts_with(q) {
         return Some(6);
     }
-    let word_start = name.match_indices(q).any(|(i, _)| {
+    if name.match_indices(q).any(|(i, _)| {
         name[..i]
             .chars()
             .next_back()
             .is_some_and(|c| !c.is_alphanumeric())
-    });
-    if word_start {
-        return Some(4);
+    }) {
+        return Some(5);
+    }
+    if q.chars().nth(1).is_some() {
+        let mut initials = name
+            .split(|c: char| !c.is_alphanumeric())
+            .filter_map(|s| s.chars().next());
+        if q.chars().all(|c| initials.next() == Some(c)) {
+            return Some(4);
+        }
     }
     if name.contains(q) {
         return Some(2);
@@ -72,6 +83,20 @@ mod tests {
             path_is_dir: None,
             missing: false,
         }
+    }
+
+    #[test]
+    fn literal_and_initials_win_over_incidental_matches() {
+        let mut items = vec![
+            item(1, "Orbit Settings"),
+            item(2, "Orbit"),
+            item(3, "save-scene"),
+            item(4, "Visual Studio Code"),
+        ];
+        items[0].usage.count = 500;
+        items[2].usage.count = 70;
+        assert_eq!(search(&items, " ORBIT ")[0], ItemId(2));
+        assert_eq!(search(&items, "vsc"), [ItemId(4), ItemId(3)]);
     }
 
     #[test]

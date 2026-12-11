@@ -45,6 +45,7 @@ pub enum Phase {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TabKind {
     Frequent,
+    Recent,
     Group(GroupId),
 }
 
@@ -61,6 +62,11 @@ pub enum Focus {
 enum Hot {
     Tile(usize),
     Tab(usize),
+    TabPage(usize),
+    Page(usize),
+    Settings,
+    ClearSearch,
+    GridBack,
     Search,
     All,
     Node,
@@ -234,6 +240,27 @@ enum MenuEntry {
 }
 
 impl MenuEntry {
+    fn glyph(&self) -> u16 {
+        match self {
+            Self::Cmd(Command::Open) => 0xE8A7,
+            Self::Cmd(Command::Locate | Command::OpenLocation) => 0xE838,
+            Self::Cmd(Command::Rename(_)) | Self::RenamePrompt | Self::RenameGroupPrompt => 0xE70F,
+            Self::Cmd(Command::ChangeIcon | Command::ResetIcon) => 0xEB9F,
+            Self::Cmd(Command::Pin) => 0xE718,
+            Self::Cmd(Command::Unpin) => 0xE77A,
+            Self::Cmd(Command::Remove) | Self::DeleteGroup => 0xE74D,
+            Self::Cmd(Command::RestoreToDesktop)
+            | Self::App(AppCommand::ToggleHideDesktopIcons) => 0xE7F4,
+            Self::Cmd(Command::SetGroup(_)) | Self::Category => 0xE8B7,
+            Self::NewGroupPrompt | Self::Cmd(Command::NewGroup(_)) => 0xE710,
+            Self::App(AppCommand::OpenSettings) => 0xE713,
+            Self::App(AppCommand::Quit) => 0xE7E8,
+            Self::App(AppCommand::ToggleAutostart) => 0xE768,
+            Self::App(AppCommand::ToggleRevealArea) => 0xE7B3,
+            Self::App(AppCommand::SetFanDirection(_)) | Self::Direction => 0xE7C1,
+        }
+    }
+
     fn is_submenu(&self) -> bool {
         matches!(self, MenuEntry::Category | MenuEntry::Direction)
     }
@@ -285,7 +312,7 @@ struct Popover {
     at: PointF,
 }
 
-pub const MENU_W: f32 = 236.0;
+pub const MENU_W: f32 = 266.0;
 pub const MENU_ROW: f32 = 34.0;
 pub const MENU_PAD: f32 = 6.0;
 pub const MENU_TITLE: f32 = 30.0;
@@ -584,14 +611,12 @@ impl Scene {
     pub fn accessible_results(&self) -> (RectF, Vec<(ItemId, RectF)>, usize) {
         if let Some(g) = &self.grid {
             let layout = self.grid_layout(g, g.scroll.target());
-            let visible = g
-                .ids
-                .iter()
-                .copied()
-                .zip(layout.cells)
-                .filter(|(_, r)| layout.viewport.intersects(r))
-                .collect();
-            (parts::grid_header(layout.panel).0, visible, g.ids.len())
+            let visible = layout.visible(0.0).map(|(i, r)| (g.ids[i], r)).collect();
+            (
+                parts::grid_header(layout.panel, layout.compact).0,
+                visible,
+                g.ids.len(),
+            )
         } else {
             let visible = self
                 .tiles
@@ -1293,9 +1318,10 @@ impl Scene {
             .action
             .as_ref()
             .map_or(0.0, |a| self.measure(a, true) * 0.9 + 40.0);
-        let w =
-            (self.measure(&t.text, false) * 0.92 + 40.0 + t.icons.len() as f32 * 26.0 + action_w)
-                .clamp(160.0, 680.0);
+        // Measure at the tab font, leaving a small margin for rounding at fractional DPI.
+        let w = (self.measure(&t.text, false) + 40.0 + t.icons.len() as f32 * 26.0 + action_w)
+            .clamp(160.0, 680.0)
+            .min((self.env.work_area.w - 16.0).max(0.0));
         let h = 40.0;
         let reach: f32 = 26.0 + 16.0 + h / 2.0;
         let safe = self.env.work_area.inflate(-8.0);
@@ -1573,13 +1599,7 @@ impl Scene {
             return self.visible_ids();
         };
         let l = self.grid_layout(g, g.scroll.target());
-        let near = l.viewport.inflate(CELL + CELL_GAP);
-        g.ids
-            .iter()
-            .zip(&l.cells)
-            .filter(|(_, r)| near.intersects(r))
-            .map(|(id, _)| *id)
-            .collect()
+        l.visible(CELL + CELL_GAP).map(|(i, _)| g.ids[i]).collect()
     }
 
     pub fn grid_ids(&self) -> Vec<ItemId> {
@@ -1603,36 +1623,38 @@ impl Scene {
     pub fn grid_cell_rect(&self, id: ItemId) -> Option<RectF> {
         let g = self.grid.as_ref()?;
         let i = g.ids.iter().position(|&x| x == id)?;
-        self.grid_target_layout()?.cells.get(i).copied()
+        Some(self.grid_target_layout()?.cell(i))
     }
     pub fn grid_chip_rects(&self) -> Vec<RectF> {
         self.grid_chip_layout().0
     }
 
-    /// Group chips flowing from the left, then the + chip and (in edit mode) "Done" at the right
-    /// end of the chip row, so they stay reachable however many groups there are.
+    /// Actions stay in the header, leaving the full width for the filter chips.
     fn grid_chip_layout(&self) -> (Vec<RectF>, RectF, Option<RectF>) {
         let Some(g) = &self.grid else {
             return (Vec::new(), RectF::default(), None);
         };
-        let (_, row) = parts::grid_header(self.grid_layout(g, 0.0).panel);
-        let (flow, plus, done) = self.chip_row_split(row);
+        let l = self.grid_layout(g, 0.0);
+        let (_, row) = parts::grid_header(l.panel, l.compact);
+        let done = RectF::new(
+            row.right() - 104.0,
+            parts::grid_back(l.panel).y,
+            104.0,
+            34.0,
+        );
+        // Name the group action when there is room. In compact mode the
+        // search field shares this row and needs the extra width.
+        let w = if !l.compact && l.panel.w >= 520.0 {
+            118.0
+        } else {
+            done.h
+        };
+        let plus = RectF::new(done.x - w - 8.0, done.y, w, done.h);
         (
-            parts::chip_rects(flow, &self.chip_widths(&g.chips)),
+            parts::chip_rects(row, &self.chip_widths(&g.chips)),
             plus,
             Some(done),
         )
-    }
-
-    /// Splits the first chip row into the chip flow area, the + chip and the Organize/Done
-    /// button at its right end.
-    fn chip_row_split(&self, row: RectF) -> (RectF, RectF, RectF) {
-        // "Organize" enters edit mode; while editing the same button reads "Done".
-        let done_w = self.measure("Organize", true) * 0.9 + 28.0;
-        let done = RectF::new(row.right() - done_w, row.y, done_w, row.h);
-        let plus = RectF::new(done.x - 8.0 - row.h, row.y, row.h, row.h);
-        let flow = RectF::new(row.x, row.y, (plus.x - 8.0 - row.x).max(0.0), row.h);
-        (flow, plus, done)
     }
 
     /// Chip text widths, measured bold for every chip so selecting one never reflows the rows.
@@ -1646,9 +1668,8 @@ impl Scene {
     /// Rows `chips` wrap onto in a panel on the current work area.
     fn chip_rows_for(&self, chips: &[(Chip, String)]) -> usize {
         let panel_w = GridLayout::panel_width(self.env.work_area);
-        let (_, row) = parts::grid_header(RectF::new(0.0, 0.0, panel_w, 0.0));
-        let (flow, _, _) = self.chip_row_split(row);
-        parts::chip_row_count(flow, &self.chip_widths(chips))
+        let (_, row) = parts::grid_header(RectF::new(0.0, 0.0, panel_w, 0.0), false);
+        parts::chip_row_count(row, &self.chip_widths(chips))
     }
 
     fn grid_chips(c: &Collection) -> Vec<(Chip, String)> {
@@ -1799,20 +1820,23 @@ impl Scene {
         let q = self.search.text();
         let Some(g) = &mut self.grid else { return };
         let filter = g.chips.get(g.chip).map_or(Chip::All, |ch| ch.0.clone());
-        let group_of = |id: &ItemId| c.items.iter().find(|i| i.id == *id).map(|i| &i.group);
-        let in_chip = |id: &ItemId| match &filter {
-            Chip::All => true,
-            Chip::Unsorted => group_of(id).is_some_and(|g| g.is_none()),
-            Chip::Group(gid) => group_of(id).is_some_and(|g| g.as_ref() == Some(gid)),
-        };
         g.ids = if q.trim().is_empty() {
-            g.all.iter().copied().filter(in_chip).collect()
+            g.all.clone()
         } else {
             search::search(&c.items, &q)
-                .into_iter()
-                .filter(in_chip)
-                .collect()
         };
+        // Build membership once. Looking up every result by scanning the
+        // collection made a group change quadratic on large libraries.
+        if filter != Chip::All {
+            let group = filter.drop_group();
+            let members: std::collections::HashSet<_> = c
+                .items
+                .iter()
+                .filter(|item| item.group == group)
+                .map(|item| item.id)
+                .collect();
+            g.ids.retain(|id| members.contains(id));
+        }
         // Nothing is highlighted until the user types (Enter then opens the best match) or
         // navigates with the keyboard.
         g.selected = (!g.ids.is_empty() && !q.trim().is_empty()).then_some(0);
@@ -1844,7 +1868,7 @@ impl Scene {
         let Some(l) = self.grid_target_layout() else {
             return;
         };
-        let cell = l.cells[idx];
+        let cell = l.cell(idx);
         let scroll = l.scroll;
         if cell.y < l.viewport.y {
             self.grid_scroll_to(scroll - (l.viewport.y - cell.y), now);
@@ -1886,6 +1910,7 @@ impl Scene {
                 }
                 SceneAction::None
             }
+            Key::Enter if self.grid_editing() => SceneAction::None,
             Key::Enter => self
                 .grid_selected()
                 .map_or(SceneAction::None, SceneAction::Launch),
@@ -1963,7 +1988,13 @@ impl Scene {
         if !l.panel.contains(p) {
             return None;
         }
-        let (search_r, _) = parts::grid_header(l.panel);
+        let (search_r, _) = parts::grid_header(l.panel, l.compact);
+        if parts::grid_back(l.panel).contains(p) {
+            return Some(Hot::GridBack);
+        }
+        if !self.search.is_empty() && parts::clear_button(search_r).contains(p) {
+            return Some(Hot::ClearSearch);
+        }
         if search_r.contains(p) {
             return Some(Hot::GridSearch);
         }
@@ -1978,7 +2009,7 @@ impl Scene {
             return Some(Hot::ChipDone);
         }
         if l.viewport.contains(p)
-            && let Some(i) = l.cells.iter().position(|r| r.contains(p))
+            && let Some((i, _)) = l.visible(0.0).find(|(_, r)| r.contains(p))
         {
             return Some(Hot::GridCell(i));
         }
@@ -2029,6 +2060,13 @@ impl Scene {
     fn tabs_for(c: &Collection) -> Vec<(TabKind, String)> {
         std::iter::once((TabKind::Frequent, "Frequent".to_string()))
             .chain(Self::used_groups(c).map(|g| (TabKind::Group(g.id.clone()), g.label.clone())))
+            // Append so Ctrl+2..9 keeps the same group assignments.
+            .chain(
+                c.items
+                    .iter()
+                    .any(|i| i.usage.last_used.is_some() && i.usage.count > 0)
+                    .then(|| (TabKind::Recent, "Recent".to_string())),
+            )
             .collect()
     }
 
@@ -2075,6 +2113,7 @@ impl Scene {
         match &self.tabs[self.tab].0 {
             TabKind::Frequent => ranking::frequent(c, usize::from(c.settings.frequent_limit)),
             TabKind::Group(g) => ranking::category_items(c, g),
+            TabKind::Recent => ranking::recent(c),
         }
     }
 
@@ -2124,6 +2163,9 @@ impl Scene {
             }
             if self.hot == Some(Hot::ChipAdd) {
                 let r = self.grid_chip_layout().1;
+                if r.w > r.h {
+                    return None;
+                }
                 return Some(CaptionVisual {
                     name: "New group".into(),
                     detail: String::new(),
@@ -2140,7 +2182,7 @@ impl Scene {
             }?;
             let id = g.ids.get(i)?;
             let l = self.grid_layout(g, g.scroll.value(now));
-            let cell = *l.cells.get(i)?;
+            let cell = l.cell(i);
             if !l.viewport.intersects(&cell) {
                 return None;
             }
@@ -2159,16 +2201,41 @@ impl Scene {
         if hover < 0.05 || self.phase == Phase::Closing {
             return None;
         }
-        // Outside the arc (away from the node and controls) and tilted like the tile, so it
-        // lines up with its icon and never lands on a neighbour.
-        let out = self.dir();
+        // If a caption would be pushed over the icon by the top or bottom
+        // edge, flip it into the gap between the fan and the controls.
+        let mut out = self.dir();
         let side = t.slot.size * t.anim.scale.value(now) * HOVER_SCALE;
+        let mut rotation_deg = t.slot.rotation_deg;
+        let center = t.anim.pos(now);
+        let mut anchor = parts::caption_anchor(center, side, rotation_deg, out);
+        let room = if out.y < 0.0 {
+            anchor.y - self.env.work_area.y
+        } else {
+            self.env.work_area.bottom() - anchor.y
+        };
+        if out.y.abs() > 0.99 && room < parts::CAPTION_H + 6.0 {
+            let inward = PointF::new(0.0, -out.y);
+            let edge = parts::rotated_bounds(center, side, side, rotation_deg).h / 2.0;
+            let alt = PointF::new(center.x, center.y + inward.y * (edge + parts::CAPTION_GAP));
+            let bounds = RectF::centered(
+                PointF::new(alt.x, alt.y + inward.y * parts::CAPTION_H / 2.0),
+                parts::CAPTION_MAX_W,
+                parts::CAPTION_H,
+            );
+            if !bounds.intersects(&self.layout.controls)
+                && self.env.work_area.contains_rect(&bounds)
+            {
+                anchor = alt;
+                out = inward;
+                rotation_deg = 0.0;
+            }
+        }
         Some(CaptionVisual {
             name: name(&t.id)?,
             detail: detail(&t.id),
-            anchor: parts::caption_anchor(t.anim.pos(now), side, t.slot.rotation_deg, out),
+            anchor,
             out,
-            rotation_deg: t.slot.rotation_deg,
+            rotation_deg,
             id: Some(t.id),
             alpha: hover,
         })
@@ -2569,17 +2636,6 @@ impl Scene {
         best.map(|b| b.0)
     }
 
-    fn tab_rects(&self) -> Vec<RectF> {
-        let row = parts::controls_parts(self.layout.controls).tabs_row;
-        let widths: Vec<f32> = self
-            .tabs
-            .iter()
-            .enumerate()
-            .map(|(i, t)| self.measure(&t.1, i == self.tab))
-            .collect();
-        parts::tab_rects(row, &widths)
-    }
-
     fn hit(&self, p: PointF, now: f64) -> Option<Hot> {
         if self.toast_action_hit(p, now) {
             return Some(Hot::ToastAction);
@@ -2602,13 +2658,27 @@ impl Scene {
             return Some(Hot::Tile(i));
         }
         let parts = parts::controls_parts(self.layout.controls);
-        if let Some(i) = self
-            .tab_rects()
-            .iter()
-            .position(|r| r.contains(p))
-            .filter(|_| self.search.is_empty())
+        if self.search.is_empty() && self.all_count > 0 {
+            let layout = parts::tab_layout(parts.tabs_row, self.tabs.len(), self.tab);
+            if let Some((i, _)) = layout.tabs.iter().find(|(_, r)| r.contains(p)) {
+                return Some(Hot::Tab(*i));
+            }
+            if let Some(arrows) = layout.arrows
+                && let Some(i) = arrows.iter().position(|r| r.contains(p))
+            {
+                return Some(Hot::TabPage(i));
+            }
+        }
+        if self.pages() > 1
+            && let Some(i) = parts.page_buttons().iter().position(|r| r.contains(p))
         {
-            return Some(Hot::Tab(i));
+            return Some(Hot::Page(i));
+        }
+        if parts.settings.contains(p) {
+            return Some(Hot::Settings);
+        }
+        if !self.search.is_empty() && parts::clear_button(parts.search).contains(p) {
+            return Some(Hot::ClearSearch);
         }
         if parts.search.contains(p) {
             return Some(Hot::Search);
@@ -2656,8 +2726,12 @@ impl Scene {
             if self.focus == Focus::None {
                 self.focus = Focus::Tiles;
             }
-        } else if self.focus != Focus::Tiles
-            || matches!(hot, Some(Hot::Tab(_) | Hot::Search | Hot::All))
+        } else if self.search.is_empty()
+            && (self.focus != Focus::Tiles
+                || matches!(
+                    hot,
+                    Some(Hot::Tab(_) | Hot::Search | Hot::All | Hot::Settings)
+                ))
         {
             self.selected = self
                 .selected
@@ -2734,6 +2808,11 @@ impl Scene {
             Some(
                 Hot::Tile(_)
                 | Hot::Tab(_)
+                | Hot::TabPage(_)
+                | Hot::Page(_)
+                | Hot::Settings
+                | Hot::ClearSearch
+                | Hot::GridBack
                 | Hot::All
                 | Hot::Controls
                 | Hot::GridCell(_)
@@ -2816,6 +2895,30 @@ impl Scene {
             }
             Some(Hot::Tab(i)) => {
                 self.switch_tab(i, now, c);
+                SceneAction::None
+            }
+            Some(Hot::Page(i)) => {
+                let step = if i == 0 { self.pages() - 1 } else { 1 };
+                self.set_page((self.page + step) % self.pages(), now);
+                SceneAction::None
+            }
+            Some(Hot::TabPage(dir)) => {
+                let n = parts::VISIBLE_TABS;
+                let pages = self.tabs.len().div_ceil(n);
+                let next = if dir == 0 { pages - 1 } else { 1 };
+                self.switch_tab(((self.tab / n + next) % pages) * n, now, c);
+                SceneAction::None
+            }
+            Some(Hot::Settings) => SceneAction::App(AppCommand::OpenSettings),
+            Some(Hot::ClearSearch) => {
+                self.search.clear();
+                self.focus = Focus::Search;
+                self.hot = None;
+                self.search_changed(now, c);
+                SceneAction::None
+            }
+            Some(Hot::GridBack) => {
+                self.hide_grid(now, c);
                 SceneAction::None
             }
             Some(Hot::All) => SceneAction::ShowAll,
@@ -2939,6 +3042,22 @@ impl Scene {
         }
         if self.popover.is_some() {
             return self.popover_key(key, mods);
+        }
+        if mods.ctrl && !mods.alt {
+            match key {
+                Key::Letter('K') => {
+                    self.focus = Focus::Search;
+                    self.search.select_all();
+                    return SceneAction::None;
+                }
+                Key::Letter('R') if self.grid.is_none() => {
+                    if let Some(i) = self.tabs.iter().position(|t| t.0 == TabKind::Recent) {
+                        self.switch_tab(i, now, c);
+                    }
+                    return SceneAction::None;
+                }
+                _ => {}
+            }
         }
         // Keep the caret in the edit field while browsing matches in search rank order.
         if self.focus == Focus::Search
@@ -3130,7 +3249,8 @@ impl Scene {
                 pop: t.pop.value(now),
                 label: name,
                 // Small tiles show the icon alone (larger); the name is in the hover caption.
-                show_label: t.slot.size >= LABEL_MIN_TILE,
+                show_label: t.slot.size >= LABEL_MIN_TILE
+                    || (!self.search.is_empty() && t.slot.size >= 68.0),
                 missing,
             }
         };
@@ -3150,6 +3270,19 @@ impl Scene {
             } else {
                 usize::MAX
             },
+            page: self.page,
+            pages: self.pages(),
+            arrow_hover: match self.hot {
+                Some(Hot::Page(i)) => Some(i),
+                _ => None,
+            },
+            page_hover: match self.hot {
+                Some(Hot::TabPage(i)) => Some(i),
+                _ => None,
+            },
+            settings_hover: self.hot == Some(Hot::Settings),
+            clear_hover: self.hot == Some(Hot::ClearSearch),
+            selection: self.search.selection(),
             hover_tab: match self.hot {
                 Some(Hot::Tab(i)) => Some(i),
                 _ => None,
@@ -3189,16 +3322,6 @@ impl Scene {
             arc: self.arc_visual(now),
             tiles,
             controls,
-            page: (self.pages() > 1 && self.grid.is_none()).then(|| {
-                (
-                    self.page,
-                    self.pages(),
-                    PointF::new(
-                        self.layout.controls.center().x,
-                        self.layout.controls.y - 14.0,
-                    ),
-                )
-            }),
             grid: self.grid.as_ref().map(|g| self.grid_visual(g, now)),
             menu: self.menu.as_ref().map(|m| {
                 let (panel, rows) = self.menu_geom(m);
@@ -3213,6 +3336,7 @@ impl Scene {
                         .map(|(i, ((e, label, checked), r))| MenuRow {
                             rect: r,
                             label: label.clone(),
+                            glyph: e.glyph(),
                             checked: *checked,
                             hover: m.hover == Some(i),
                             danger: matches!(
@@ -3258,11 +3382,10 @@ impl Scene {
             Some(Hot::GridCell(i)) => Some(i),
             _ => None,
         };
-        let cells = g
-            .ids
-            .iter()
-            .enumerate()
-            .map(|(i, id)| {
+        let cells = layout
+            .visible(3.0)
+            .map(|(i, rect)| {
+                let id = &g.ids[i];
                 let (name, missing) = self
                     .labels
                     .get(id)
@@ -3279,6 +3402,7 @@ impl Scene {
                     _ => 0.0,
                 };
                 GridCellVisual {
+                    rect,
                     id: *id,
                     label: name,
                     missing,
@@ -3323,6 +3447,10 @@ impl Scene {
             search_text: self.search.text(),
             search_focused: self.focus == Focus::Search,
             caret: self.search.caret(),
+            selection: self.search.selection(),
+            back_hover: self.hot == Some(Hot::GridBack),
+            clear_hover: self.hot == Some(Hot::ClearSearch),
+            total: g.all.len(),
             alpha: g.alpha.value(now).clamp(0.0, 1.0),
         }
     }
@@ -3385,6 +3513,133 @@ mod tests {
     }
 
     const DONE: f64 = OPEN_MS + 1.0;
+
+    fn click_at(scene: &mut Scene, c: &Collection, p: PointF, now: f64) -> SceneAction {
+        scene.on_mouse_move(p, now);
+        assert_eq!(scene.on_mouse_down(p, now), SceneAction::None);
+        scene.on_mouse_up(p, now, c)
+    }
+
+    #[test]
+    fn search_shortcut_selects_all_and_clear_keeps_the_current_view() {
+        let c = coll(40);
+        let mut s = opened(&c);
+        let ctrl = Mods {
+            ctrl: true,
+            ..Default::default()
+        };
+        let settings = parts::controls_parts(s.layout.controls).settings.center();
+        assert_eq!(
+            click_at(&mut s, &c, settings, DONE),
+            SceneAction::App(AppCommand::OpenSettings)
+        );
+        for grid in [false, true] {
+            if grid {
+                s.show_grid(DONE, &c);
+                s.tick(DONE + 500.0);
+            }
+            let t = DONE + 1000.0;
+            s.replace_search("App 23", t, &c);
+            s.on_key(Key::Letter('K'), ctrl, t, &c);
+            assert_eq!(s.search.selection(), Some((0, 6)));
+            s.on_char('3', t, &c);
+            assert_eq!(s.search_text(), "3");
+            let field = s.accessible_results().0;
+            assert_eq!(
+                click_at(&mut s, &c, parts::clear_button(field).center(), t),
+                SceneAction::None
+            );
+            assert!(s.search.is_empty());
+            assert_eq!(s.focus, Focus::Search);
+            assert_eq!(s.in_grid(), grid);
+        }
+        let back = parts::grid_back(s.grid_target_layout().unwrap().panel);
+        click_at(&mut s, &c, back.center(), DONE + 1400.0);
+        assert!(!s.in_grid());
+        assert_eq!(s.tab_label(), "Frequent");
+    }
+
+    #[test]
+    fn search_tiles_keep_distinguishing_labels_for_similar_icons() {
+        let mut c = coll(6);
+        for it in &mut c.items {
+            it.name = format!("Computer shortcut {}", it.id.0);
+        }
+        let mut s = opened(&c);
+        s.replace_search("co", DONE, &c);
+        s.tick(DONE + 500.0);
+        let frame = s.frame(DONE + 500.0);
+        assert_eq!(frame.tiles.len(), 6);
+        assert!(frame.tiles.iter().all(|tile| tile.show_label));
+    }
+
+    #[test]
+    fn recent_has_real_launches_and_clickable_pages() {
+        let mut c = coll(31);
+        c.items[30].usage.last_used = Some(500);
+        let mut s = opened(&c);
+        s.on_key(
+            Key::Letter('R'),
+            Mods {
+                ctrl: true,
+                ..Default::default()
+            },
+            DONE,
+            &c,
+        );
+        assert_eq!(s.tab_label(), "Recent");
+        assert_eq!(s.visible_ids()[0], ItemId(31));
+        let arrows = parts::controls_parts(s.layout.controls).page_buttons();
+        click_at(&mut s, &c, arrows[1].center(), DONE + 400.0);
+        assert_eq!(s.page, 1);
+        click_at(&mut s, &c, arrows[0].center(), DONE + 800.0);
+        assert_eq!(s.page, 0);
+        ranking::reset_usage(&mut c);
+        assert!(!Scene::tabs_for(&c).iter().any(|t| t.0 == TabKind::Recent));
+    }
+
+    #[test]
+    fn compact_fan_places_the_caption_between_icon_and_controls() {
+        let mut e = env();
+        e.work_area = RectF::new(0.0, 0.0, 1366.0 / 1.5, 464.0);
+        e.node = PointF::new(e.work_area.center().x, 390.0);
+        let mut s = Scene::new(e);
+        s.open(&coll(10), 0.0, false);
+        s.tick(DONE);
+        let first = s.layout.slots[0];
+        s.on_mouse_move(first.center, DONE);
+        let cap = s.frame(DONE + 1000.0).caption.unwrap();
+        assert!(cap.anchor.y > first.hover_bounds().bottom());
+        assert!(cap.anchor.y + parts::CAPTION_H < s.layout.controls.y);
+    }
+
+    #[test]
+    fn many_groups_can_be_reached_by_pointer_without_expanding_the_console() {
+        let mut c = coll(12);
+        for (i, item) in c.items.iter_mut().enumerate() {
+            let id = GroupId::new(&format!("user-{i}"));
+            item.group = Some(id.clone());
+            c.groups.push(crate::model::item::Group {
+                id,
+                label: format!("Very long group name {i}"),
+                builtin: false,
+            });
+        }
+        let mut s = opened(&c);
+        let row = parts::controls_parts(s.layout.controls).tabs_row;
+        let arrows = parts::tab_layout(row, s.tabs.len(), 0).arrows.unwrap();
+        click_at(&mut s, &c, arrows[1].center(), DONE + 500.0);
+        assert_eq!(s.tab, parts::VISIBLE_TABS);
+        let arrows = parts::tab_layout(
+            parts::controls_parts(s.layout.controls).tabs_row,
+            s.tabs.len(),
+            s.tab,
+        )
+        .arrows
+        .unwrap();
+        click_at(&mut s, &c, arrows[0].center(), DONE + 1000.0);
+        assert_eq!(s.tab, 0);
+    }
 
     #[test]
     fn open_shows_frequent_top_ten_in_rank_order() {
@@ -3653,6 +3908,17 @@ mod tests {
         s.on_mouse_up(games_chip.center(), later, &c);
         assert_eq!(s.grid_ids(), vec![ItemId(3), ItemId(8)]);
         s.on_wheel(-1.0, later);
+    }
+
+    #[test]
+    fn drop_toast_reserves_space_for_the_message_and_all_three_icons() {
+        let mut s = Scene::new(env());
+        let message = "Added 3 shortcuts · Already in Orbit: Steam";
+        s.show_toast(message.into(), vec![ItemId(1), ItemId(2), ItemId(3)], 0.0);
+        let width = s.toast_rect().unwrap().w;
+        assert!(width - 38.0 - 3.0 * 26.0 >= s.measure(message, false));
+        s.env.work_area.w = 360.0;
+        assert!(s.toast_rect().unwrap().w <= 344.0);
     }
 
     #[test]
@@ -4050,7 +4316,7 @@ mod tests {
         c.items[0].group = Some(GroupId::new(GroupId::GAMES));
         let s = opened(&c);
         let tabs: Vec<&str> = s.tabs.iter().map(|t| t.1.as_str()).collect();
-        assert_eq!(tabs, ["Frequent", "Games"]);
+        assert_eq!(tabs, ["Frequent", "Games", "Recent"]);
     }
 
     #[test]
@@ -4349,13 +4615,15 @@ mod tests {
         // The group loses its only item: its tab goes and the fan falls back to Frequent.
         c.items[0].group = None;
         s.groups_changed(DONE, &c);
-        assert_eq!(s.tabs.len(), 1);
+        assert_eq!(s.tabs.len(), 2);
+        assert_eq!(s.tabs[1].0, TabKind::Recent);
         assert_eq!(s.tab_label(), "Frequent");
         assert_eq!(s.visible_ids().len(), 2);
         // A group that gets its first item appears without reopening.
         c.items[1].group = Some(GroupId::new("apps"));
         s.groups_changed(DONE, &c);
-        assert_eq!(s.tabs.len(), 2);
+        assert_eq!(s.tabs.len(), 3);
+        assert_eq!(s.tabs[2].0, TabKind::Recent);
         assert_eq!(s.tab_label(), "Frequent");
     }
 
