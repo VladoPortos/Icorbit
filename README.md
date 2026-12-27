@@ -83,12 +83,11 @@ them keeps your collection.
 ### Build from source
 
 You need [Rust](https://rustup.rs) 1.90 or newer with the MSVC toolchain
-(`stable-x86_64-pc-windows-msvc`).
+(`stable-x86_64-pc-windows-msvc`), Visual Studio C++ Build Tools and the Windows SDK.
+From the root of a fresh clone, run
 
 ```powershell
-git clone https://github.com/VladoPortos/Icorbit.git
-cd Icorbit
-cargo build --release
+cargo build --release --locked
 .\target\release\orbit.exe
 ```
 
@@ -195,15 +194,12 @@ src/
     saver.rs         background writer, so a slow disk never stalls the UI
     accessibility.rs UI Automation for the node, search field and results (AccessKit)
     tray.rs, system.rs, launch.rs, inbox.rs
-tests/             integration tests (store I/O, shortcuts, drag & drop, launching, device loss,
-                   backdrop, accessibility)
 installer/
   orbit.iss        Inno Setup script for the per-user installer
 .github/workflows/
   build.yml        CI build and test; a version tag publishes a release
 docs/
   spec.md          the original product spec
-  verification.md  how each requirement was verified, plus known limitations
   reference.png    the visual reference the design follows
 ```
 
@@ -220,7 +216,7 @@ Two design rules make Orbit easy to change safely:
 Build, test and lint:
 
 ```powershell
-cargo test                                  # ~195 unit + integration tests
+cargo test --locked                         # unit tests in the Rust source
 cargo clippy --all-targets -- -D warnings   # must be clean
 cargo fmt
 ```
@@ -232,9 +228,8 @@ cargo build --release
 .\target\release\orbit.exe --preview out.png --view grid
 ```
 
-GitHub Actions runs the formatter, Clippy, the unit tests and the tests that don't need a
-desktop (`store_io`, `shortcut_parse`). The other integration tests drive real windows, drag and
-drop and launching, so run the full `cargo test` locally before pushing.
+GitHub Actions checks formatting, runs Clippy and the unit tests, then builds the release.
+For changes to Windows integration, also check the affected behaviour on a real desktop.
 
 ### Making a release
 
@@ -293,7 +288,6 @@ file lands in `target\installer\`.
 - In tight corners the fan becomes a rotated column rather than a dedicated quarter-arc layout.
 - Windows has no public "drag started" event, so a hidden node is revealed during a drag by a
   1-second check. A very quick drag may not reveal it.
-- More in [`docs/verification.md`](docs/verification.md).
 
 ## License
 

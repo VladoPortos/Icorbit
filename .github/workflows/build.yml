@@ -35,13 +35,11 @@ jobs:
       - name: Lint
         run: cargo clippy --all-targets -- -D warnings
 
-      # Tests that need an interactive desktop or GPU (drag and drop, launching, desktop icons,
-      # composition windows) run locally only; see "Modifying Orbit" in the README.
       - name: Test
-        run: cargo test --lib --test store_io --test shortcut_parse
+        run: cargo test --locked
 
       - name: Build release
-        run: cargo build --release
+        run: cargo build --release --locked
 
       - uses: actions/upload-artifact@v7
         with:
