@@ -198,9 +198,7 @@ installer/
   orbit.iss        Inno Setup script for the per-user installer
 .github/workflows/
   build.yml        CI build and test; a version tag publishes a release
-docs/
-  spec.md          the original product spec
-  reference.png    the visual reference the design follows
+docs/screenshots/  images used in this README
 ```
 
 Two design rules make Orbit easy to change safely:
