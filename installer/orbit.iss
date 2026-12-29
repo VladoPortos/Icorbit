@@ -1,5 +1,5 @@
 ; Inno Setup script for Orbit. Per-user install: no administrator rights, nothing under HKLM.
-; Build: ISCC.exe /DAppVersion=0.1.0 installer\orbit.iss  (run from the repository root after
+; Build: ISCC.exe /DAppVersion=0.2.0 installer\orbit.iss  (run from the repository root after
 ; `cargo build --release`). Output: target\installer\orbit-<version>-setup.exe
 
 #ifndef AppVersion

@@ -231,13 +231,15 @@ For changes to Windows integration, also check the affected behaviour on a real 
 
 ### Making a release
 
-1. Bump `version` in `Cargo.toml`, then run `cargo build` so `Cargo.lock` follows, and commit.
-2. Tag and push: `git tag v0.2.0 && git push origin main v0.2.0`.
+1. Update the version in `Cargo.toml` and `orbit.manifest` (with a fourth component of zero).
+   Run `cargo build` to update `Cargo.lock` and commit the changes.
+2. Tag the release (for example, `git tag -a v0.2.0 -m "Orbit 0.2.0"`) and push `main` and the tag to both Gitea and GitHub.
+   The push to GitHub triggers publication.
 3. The `Build` workflow checks that the tag matches `Cargo.toml`, builds the installer and the
    portable zip, and publishes them as a GitHub release with generated notes.
 
 To build the installer locally, install [Inno Setup 6](https://jrsoftware.org/isinfo.php) and
-run `ISCC.exe /DAppVersion=0.1.0 installer\orbit.iss` after `cargo build --release`. The setup
+run `ISCC.exe /DAppVersion=0.2.0 installer\orbit.iss` after `cargo build --release`. The setup
 file lands in `target\installer\`.
 
 ### Common tweaks
